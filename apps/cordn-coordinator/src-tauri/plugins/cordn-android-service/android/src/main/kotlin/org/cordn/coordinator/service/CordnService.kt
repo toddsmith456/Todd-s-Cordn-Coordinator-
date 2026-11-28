@@ -31,6 +31,7 @@ internal class CordnService : Service() {
         var restartWakeLock: PowerManager.WakeLock? = null,
         var notificationText: String = "Starting coordinator…",
         var generation: Long = 0,
+        var transitionEpoch: Long = 0,
         var noRelaySince: Long = 0,
         var stalledSince: Long = 0,
         var repairAt: Long = 0,
@@ -101,6 +102,7 @@ internal class CordnService : Service() {
 
         if (intent == null || intent.action == ACTION_BOOT_RESUME) {
             val boot = intent?.action == ACTION_BOOT_RESUME
+            var restoreIndex = 0
             for (item in InstanceRegistry.list(noBackupFilesDir)) {
                 val id = item.optString("id")
                 val restore = runCatching {
@@ -111,8 +113,17 @@ internal class CordnService : Service() {
                 }.getOrDefault(false)
                 if (restore) {
                     val w = workers.getOrPut(id) { Worker(id) }
+                    if (w.running.get() || w.recoveryPending) continue
                     w.recoveryPolicy.stopped = false
-                    startWorker(w, null)
+                    w.recoveryPending = true
+                    val epoch = ++w.transitionEpoch
+                    val delay = restoreIndex++ * 2_000L + kotlin.random.Random.nextLong(0L, 500L)
+                    handler.postDelayed({
+                        if (w.transitionEpoch == epoch && w.recoveryPending && !w.recoveryPolicy.stopped) {
+                            w.recoveryPending = false
+                            startWorker(w, null)
+                        }
+                    }, delay)
                 }
             }
             if (!anyRunning()) { maybeStopService(); return START_NOT_STICKY }
@@ -150,6 +161,7 @@ internal class CordnService : Service() {
                         } else ReliabilitySettings.setWanted(noBackupFilesDir, id, false)
                         val w = workers[id] ?: return@control
                         RecoveryJournal.record(InstanceRegistry.instanceDir(noBackupFilesDir, id), "stop")
+                        w.transitionEpoch++
                         w.recoveryPolicy.stopped = true
                         w.recoveryPending = false
                         w.restartRequested = false
@@ -158,7 +170,7 @@ internal class CordnService : Service() {
                     }
                 } catch (e: Exception) {
                     workers[id]?.let { w ->
-                        w.recoveryPolicy.stopped = true; w.recoveryPending = false; w.restartRequested = false
+                        w.transitionEpoch++; w.recoveryPolicy.stopped = true; w.recoveryPending = false; w.restartRequested = false
                         if (w.running.get()) native.stopCoordinator(id)
                     }
                     writeStatus(id, "error", "Stop could not be saved; check device storage")
@@ -178,6 +190,7 @@ internal class CordnService : Service() {
         if (!wanted) { maybeStopService(); return if (anyRunning()) START_STICKY else START_NOT_STICKY }
         // If a Stop is already in flight, restart only after the old worker exits.
         if (worker.running.get() && worker.recoveryPolicy.stopped) worker.restartRequested = true
+        worker.transitionEpoch++
         worker.recoveryPolicy.stopped = false
         worker.recoveryPending = false
         worker.recoveryPolicy.reset()
@@ -226,7 +239,8 @@ internal class CordnService : Service() {
             val runtimeWorkers = ResourceProfile.runtimeWorkers(memory.totalMem, Runtime.getRuntime().availableProcessors(), manager.isLowRamDevice)
             RecoveryJournal.record(instanceDir, "start")
             Thread({
-                val error = native.runCoordinator(instanceId, configJson, privateKey, instanceDir.absolutePath, runtimeWorkers)
+                val error = try { native.runCoordinator(instanceId, configJson, privateKey, instanceDir.absolutePath, runtimeWorkers) }
+                    catch (_: Throwable) { """{"kind":"fatal","message":"Native coordinator failed; manual attention required"}""" }
                 Handler(Looper.getMainLooper()).post {
                     worker.running.set(false)
                     worker.lease?.close(); worker.lease = null
@@ -238,9 +252,10 @@ internal class CordnService : Service() {
                         startWorker(worker, null)
                         Handler(Looper.getMainLooper()).postDelayed({ releaseRestartWakeLock(worker) }, 30_000L)
                     } else if (error != null && !worker.recoveryPolicy.stopped) {
-                        if (isFatalCoordinatorError(error)) {
+                        val failure = NativeFailure.parse(error)
+                        if (!failure.transient) {
                             runCatching { CoordinationLocks.control(noBackupFilesDir, instanceId) { ReliabilitySettings.blockIfGeneration(noBackupFilesDir, instanceId, worker.desiredGeneration) } }
-                            writeStatus(instanceId, "error", error)
+                            writeStatus(instanceId, "error", failure.message)
                             releaseRestartWakeLock(worker)
                             maybeStopService()
                         } else {
@@ -251,12 +266,14 @@ internal class CordnService : Service() {
                                 RecoveryJournal.record(InstanceRegistry.instanceDir(noBackupFilesDir, instanceId), "retry")
                                 val attempt = worker.recoveryPolicy.attemptCount()
                                 val nextRetryAt = System.currentTimeMillis() + delayMs
-                                writeStatus(instanceId, "starting", error = error, recoveryAttempt = attempt, nextRetryAt = nextRetryAt)
+                                writeStatus(instanceId, "starting", error = failure.message, recoveryAttempt = attempt, nextRetryAt = nextRetryAt)
                                 worker.notificationText = "Recovering — attempt $attempt, retrying in ${formatDelay(delayMs)}"
                                 updateNotification()
                                 releaseRestartWakeLock(worker)
+                                val retryEpoch = worker.transitionEpoch
+                                val retryGeneration = worker.generation
                                 handler.postDelayed({
-                                    if (worker.recoveryPending && !worker.recoveryPolicy.stopped && !worker.running.get()) {
+                                    if (worker.transitionEpoch == retryEpoch && worker.generation == retryGeneration && worker.recoveryPending && !worker.recoveryPolicy.stopped && !worker.running.get()) {
                                         worker.recoveryPending = false
                                         startWorker(worker, null)
                                     }
@@ -268,7 +285,7 @@ internal class CordnService : Service() {
                             }
                         }
                     } else {
-                        if (error != null) writeStatus(instanceId, "error", error) else writeStatus(instanceId, "stopped")
+                        if (error != null && !worker.recoveryPolicy.stopped) writeStatus(instanceId, "error", NativeFailure.parse(error).message) else writeStatus(instanceId, "stopped")
                         releaseRestartWakeLock(worker)
                         maybeStopService()
                     }
@@ -291,7 +308,7 @@ internal class CordnService : Service() {
         if (!worker.running.get() || worker.recoveryPolicy.stopped || worker.restartRequested) return
         val wanted = runCatching { CoordinationLocks.control(noBackupFilesDir, worker.instanceId) { ReliabilitySettings.wanted(noBackupFilesDir, worker.instanceId) } }.getOrDefault(false)
         if (!wanted) {
-            worker.recoveryPolicy.stopped = true; worker.recoveryPending = false; worker.restartRequested = false
+            worker.transitionEpoch++; worker.recoveryPolicy.stopped = true; worker.recoveryPending = false; worker.restartRequested = false
             writeStatus(worker.instanceId, "stopping"); native.stopCoordinator(worker.instanceId); return
         }
         if (slept) {
@@ -309,7 +326,7 @@ internal class CordnService : Service() {
         val noRelays = networkValidated && (health?.optInt("totalRelays", 0) ?: 0) > 0 && (health?.optInt("connectedRelays", 0) ?: 0) == 0
         if (noRelays && !noProgress) {
             if (worker.noRelaySince == 0L) worker.noRelaySince = now
-            if (now - worker.noRelaySince >= 120_000L && worker.repairAt == 0L) {
+            if (RecoveryDecisions.repairDue(now, worker.noRelaySince, worker.repairAt)) {
                 native.networkChanged(worker.instanceId); RecoveryJournal.record(dir, "network-repair"); worker.repairAt = now
             }
         } else { worker.noRelaySince = 0; worker.repairAt = 0 }
@@ -323,9 +340,7 @@ internal class CordnService : Service() {
             noRelays -> "Waiting for relay connection"
             else -> "Coordinator running — delivery unverified"
         }
-        val dueStall = worker.stalledSince != 0L && now - worker.stalledSince >= 180_000L
-        val dueRelay = mode != "conservative" && worker.repairAt != 0L && now - worker.repairAt >= 120_000L
-        if ((dueStall || dueRelay) && now >= worker.nextAutomaticRestart) {
+        if (RecoveryDecisions.restartDue(mode, now, worker.stalledSince, worker.repairAt, worker.nextAutomaticRestart)) {
             worker.automaticAttempts = (worker.automaticAttempts + 1).coerceAtMost(7)
             val base = RecoveryPolicy.delayForAttempt(worker.automaticAttempts).coerceAtLeast(600_000L)
             worker.nextAutomaticRestart = now + RecoveryPolicy.jittered(base, kotlin.random.Random.nextInt(80, 121))
@@ -361,25 +376,6 @@ internal class CordnService : Service() {
         val minutes = totalSeconds / 60
         val seconds = totalSeconds % 60
         return if (minutes <= 0) "${seconds}s" else if (seconds == 0L) "${minutes}m" else "${minutes}m ${seconds}s"
-    }
-
-    private fun isFatalCoordinatorError(error: String): Boolean {
-        val lower = error.lowercase()
-        return listOf(
-            "private key is not a valid nostr secret key",
-            "private key must be 64 hex characters",
-            "invalid private key",
-            "server name is required",
-            "at least one relay is required",
-            "relay url must use ws:// or wss://",
-            "invalid relay url",
-            "database disk image is malformed",
-            "database corruption",
-            "file is not a database",
-            "unable to open database",
-            "sqlite_corrupt",
-            "sqlite_notadb",
-        ).any { lower.contains(it) }
     }
 
     private fun releaseRestartWakeLock(worker: Worker) {

@@ -71,6 +71,10 @@ pub(crate) fn encode_pubkey(payload: EncodePubkeyRequest) -> crate::Result<Pubke
     Ok(PubkeyDisplay { npub, nprofile })
 }
 
+fn native_failure(kind: &'static str, message: &'static str) -> String {
+    serde_json::json!({"kind": kind, "message": message}).to_string()
+}
+
 fn jstring_to_string(env: &mut JNIEnv, s: &JString) -> Result<String, String> {
     env.get_string(s).map_err(|e| e.to_string()).map(Into::into)
 }
@@ -86,15 +90,15 @@ pub extern "system" fn Java_org_cordn_coordinator_service_CordnNative_runCoordin
     runtime_workers: jint,
 ) -> jstring {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let instance_id = jstring_to_string(&mut env, &instance_id)?;
-        let config_json = jstring_to_string(&mut env, &config_json)?;
-        let private_key_hex = jstring_to_string(&mut env, &private_key_hex)?;
-        let data_dir = jstring_to_string(&mut env, &data_dir)?;
+        let instance_id = jstring_to_string(&mut env, &instance_id).map_err(|_| native_failure("fatal", "Unable to read startup parameters"))?;
+        let config_json = jstring_to_string(&mut env, &config_json).map_err(|_| native_failure("fatal", "Unable to read startup parameters"))?;
+        let private_key_hex = jstring_to_string(&mut env, &private_key_hex).map_err(|_| native_failure("fatal", "Unable to read startup parameters"))?;
+        let data_dir = jstring_to_string(&mut env, &data_dir).map_err(|_| native_failure("fatal", "Unable to read startup parameters"))?;
         let data_dir = Path::new(&data_dir);
         init_logging(data_dir);
         run_coordinator(&instance_id, &config_json, private_key_hex, data_dir, runtime_workers)
     }))
-    .unwrap_or_else(|_| Err("cordn coordinator panicked".into()));
+    .unwrap_or_else(|_| Err(native_failure("fatal", "Coordinator stopped unexpectedly; manual attention required")));
 
     match result {
         Ok(()) => std::ptr::null_mut(),
@@ -160,7 +164,7 @@ fn run_coordinator(
 ) -> Result<(), String> {
     let already_running = with_instance(instance_id, |rt| rt.running.swap(true, Ordering::SeqCst));
     if already_running {
-        return Err("cordn coordinator is already running".into());
+        return Err(native_failure("fatal", "Coordinator worker is already active"));
     }
     struct ResetRunning<'a>(&'a str);
     impl Drop for ResetRunning<'_> {
@@ -174,8 +178,8 @@ fn run_coordinator(
     let _reset = ResetRunning(instance_id);
 
     let config: CoordinatorConfig =
-        serde_json::from_str(config_json).map_err(|error| error.to_string())?;
-    config.validate().map_err(|error| error.to_string())?;
+        serde_json::from_str(config_json).map_err(|_| native_failure("fatal", "Coordinator configuration is invalid"))?;
+    config.validate().map_err(|_| native_failure("fatal", "Coordinator configuration is invalid"))?;
     let server_config = server_config(config, private_key_hex, data_dir);
     let status_path = data_dir.join("cordn-status.json");
     let (stop_tx, stop_rx) = oneshot::channel();
@@ -191,11 +195,11 @@ fn run_coordinator(
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
     if (1..=2).contains(&runtime_workers) { builder.worker_threads(runtime_workers as usize); }
-    let tokio_runtime = builder.build().map_err(|error| error.to_string())?;
+    let tokio_runtime = builder.build().map_err(|_| native_failure("fatal", "Could not create coordinator runtime"))?;
     let result = tokio_runtime.block_on(async {
         let server = runtime::start(server_config)
             .await
-            .map_err(|error| format!("{error:#}"))?;
+            .map_err(|_| native_failure("fatal", "Coordinator could not start; check identity, configuration, and storage"))?;
         let identity = server.identity().clone();
         let health = server.health();
         let health_path = data_dir.join("cordn-health.json");
@@ -208,14 +212,14 @@ fn run_coordinator(
                 battery_exempt: false,
                 ..ServiceStatus::default()
             },
-        )?;
+        ).map_err(|_| native_failure("fatal", "Unable to save coordinator status; check storage"))?;
         let running = server.run_until(async { let _ = stop_rx.await; });
         tokio::pin!(running);
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(15));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                result = &mut running => break result.map_err(|_| "Coordinator transport exited; local recovery may retry".to_string()),
+                result = &mut running => break result.map_err(|_| native_failure("transient", "Coordinator transport exited; local recovery may retry")),
                 _ = timer.tick() => {
                     let network_changed = with_instance(instance_id, |rt| rt.network_changed.swap(false, Ordering::Relaxed));
                     if network_changed { health.network_changed(); }
@@ -231,14 +235,16 @@ fn run_coordinator(
     });
 
     match result {
-        Ok(()) => write_status(&status_path, &ServiceStatus::default()),
+        Ok(()) => write_status(&status_path, &ServiceStatus::default()).map_err(|_| native_failure("fatal", "Unable to save coordinator status; check storage")),
         Err(error) => {
             let _ = write_status(
                 &status_path,
                 &ServiceStatus {
                     state: "error".into(),
                     public_key: None,
-                    last_error: Some(error.clone()),
+                    last_error: Some(serde_json::from_str::<serde_json::Value>(&error).ok()
+                        .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
+                        .unwrap_or_else(|| "Coordinator error; manual attention required".into())),
                     battery_exempt: false,
                     ..ServiceStatus::default()
                 },
