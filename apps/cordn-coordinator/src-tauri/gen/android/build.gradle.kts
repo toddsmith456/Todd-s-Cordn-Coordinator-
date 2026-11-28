@@ -12,6 +12,12 @@ buildscript {
 allprojects {
     repositories {
         google()
+        // Google's Maven Central mirror avoids CI's shared-IP Maven Central
+        // throttling for Robolectric's large test-only runtime artifacts.
+        maven {
+            url = uri("https://maven-central.storage-download.googleapis.com/maven2")
+            content { includeGroup("org.robolectric") }
+        }
         mavenCentral()
     }
 }

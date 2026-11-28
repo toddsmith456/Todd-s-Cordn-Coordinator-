@@ -104,7 +104,18 @@ jobs:
         working-directory: apps/cordn-coordinator/src-tauri/gen/android
         run: |
           set -o pipefail
-          ./gradlew :tauri-plugin-cordn-android-service:testDebugUnitTest --stacktrace 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+          # Retry only external dependency throttling, never failed tests.
+          for attempt in 1 2 3; do
+            set +e
+            ./gradlew :tauri-plugin-cordn-android-service:testDebugUnitTest --stacktrace 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -eq 0 ]; then exit 0; fi
+            if find ../../plugins/cordn-android-service/android/build/test-results/testDebugUnitTest -name 'TEST-*.xml' -print -quit 2>/dev/null | grep -q .; then exit "$status"; fi
+            if ! grep -Eq 'Received status code (429|502|503|504)' "$RUNNER_TEMP/android-build.log" || [ "$attempt" -eq 3 ]; then exit "$status"; fi
+            echo "Dependency repository throttled; retrying test setup (attempt $attempt)"
+            sleep $((attempt * 30))
+          done
       - name: Report Android test failures
         if: failure()
         shell: python
