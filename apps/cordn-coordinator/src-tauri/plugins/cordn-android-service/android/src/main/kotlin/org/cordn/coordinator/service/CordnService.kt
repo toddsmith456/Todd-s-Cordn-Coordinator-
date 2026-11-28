@@ -191,8 +191,9 @@ internal class CordnService : Service() {
         try {
             worker.lease = CoordinationLocks.control(noBackupFilesDir, instanceId) {
                 if (!ReliabilitySettings.wanted(noBackupFilesDir, instanceId) || InstanceRegistry.find(noBackupFilesDir, instanceId) == null) null
-                else CoordinationLocks.tryLease(noBackupFilesDir, instanceId)?.also {
-                    worker.desiredGeneration = ReliabilitySettings.generation(noBackupFilesDir, instanceId)
+                else {
+                    val generation = ReliabilitySettings.generation(noBackupFilesDir, instanceId)
+                    CoordinationLocks.tryLease(noBackupFilesDir, instanceId)?.also { worker.desiredGeneration = generation }
                 }
             }
             if (worker.lease == null) {
