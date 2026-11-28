@@ -64,6 +64,11 @@ class PublisherTests(unittest.TestCase):
         self.assertFalse(gh.release['draft'])
         self.assertEqual({f'cordn-coordinator-{TAG}-android-arm64.apk', f'cordn-coordinator-{TAG}-android-armv7.apk', 'SHA256SUMS.txt'}, {a['name'] for a in gh.release['assets']})
         self.assertEqual('PATCH', gh.calls[-1][0])
+    def test_existing_mismatched_asset_never_publishes(self):
+        gh = GitHub()
+        gh.release = {'id': 123, 'draft': True, 'assets': [{'name': f'cordn-coordinator-{TAG}-android-arm64.apk', 'digest': 'sha256:wrong'}], 'upload_url': 'https://uploads.example/upload{?name,label}', 'html_url': 'https://github.example/release'}
+        with self.assertRaises(SystemExit): self.run_script(gh)
+        self.assertTrue(gh.release['draft']); self.assertFalse(any(method == 'PATCH' for method, _ in gh.calls))
     def test_upload_failure_leaves_draft(self):
         gh = GitHub(fail_upload=True)
         with self.assertRaises(urllib.error.HTTPError): self.run_script(gh)
