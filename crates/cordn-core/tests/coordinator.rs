@@ -574,3 +574,30 @@ fn sqlite_committed_messages_survive_abrupt_process_exit() {
     drop(coordinator);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn many_concurrent_subscribers_receive_and_cleanup() {
+    let (coordinator, _) = coord();
+    let mut subscriptions: Vec<_> = (0..100)
+        .map(|_| {
+            coordinator
+                .subscribe_many_group_messages(&[FetchGroupMessagesInput {
+                    group_id: "group".into(),
+                    after_cursor: None,
+                }])
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(coordinator.get_active_subscription_count(), 100);
+    let record = post(&coordinator, "group", b"message");
+    for subscription in &mut subscriptions {
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), subscription.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.cursor, record.cursor);
+        assert_eq!(received.opaque_message, b"message");
+    }
+    drop(subscriptions);
+    assert_eq!(coordinator.get_active_subscription_count(), 0);
+}
