@@ -157,6 +157,18 @@ class ServiceLifecycleTest {
         assertEquals(1, fake.starts.get()); assertTrue(ReliabilitySettings.wanted(root, "default"))
         assertEquals(1L, fake.stopped.count)
     }
+    @Test fun newerStartWhileStoppingWaitsForOldWorkerLease() {
+        fake.releaseExit = CountDownLatch(1)
+        start(); stop()
+        assertTrue(fake.stopped.await(5, TimeUnit.SECONDS))
+        wanted(true)
+        service.onStartCommand(Intent(service, TestCoordinatorService::class.java)
+            .putExtra(CordnService.EXTRA_INSTANCE_ID, "default"), 0, 3)
+        drain(); assertEquals(1, fake.starts.get())
+        fake.releaseExit.countDown(); assertTrue(fake.exited.await(5, TimeUnit.SECONDS))
+        waitUntil { fake.starts.get() == 2 }
+        assertEquals(1, fake.peakActive.get())
+    }
     @Test fun bootWithOptInStartsWantedInstance() {
         CoordinationLocks.control(root, "default") { ReliabilitySettings.save(root, "default", "balanced", true) }
         wanted(true)
