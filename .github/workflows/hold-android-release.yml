@@ -6,7 +6,7 @@ permissions:
   actions: write
 jobs:
   hold:
-    if: github.event.head_commit.message == 'ci: hold Android release for handshake investigation'
+    if: contains(github.event.head_commit.message, 'hold Android release')
     runs-on: ubuntu-24.04
     steps:
       - name: Cancel pending Android release run
