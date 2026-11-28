@@ -134,6 +134,38 @@ class ServiceLifecycleTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2))
         assertEquals(0, fake.starts.get())
     }
+    @Test fun stopDuringScheduledRestartPreventsReplacement() {
+        fake.releaseExit = CountDownLatch(1)
+        RestartSchedule.save(service, "default", true, listOf("03:00"), true)
+        start()
+        service.onStartCommand(Intent(service, TestCoordinatorService::class.java).setAction(CordnService.ACTION_RESTART)
+            .putExtra(CordnService.EXTRA_INSTANCE_ID, "default"), 0, 2)
+        assertTrue(fake.stopped.await(5, TimeUnit.SECONDS))
+        stop(); fake.releaseExit.countDown(); assertTrue(fake.exited.await(5, TimeUnit.SECONDS))
+        waitUntil { workerReleased() }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(5))
+        assertEquals(1, fake.starts.get()); assertFalse(ReliabilitySettings.wanted(root, "default"))
+    }
+    @Test fun staleStopIntentDoesNotOverrideLaterStart() {
+        start(); wanted(false); wanted(true)
+        service.onStartCommand(Intent(service, TestCoordinatorService::class.java).setAction(CordnService.ACTION_STOP)
+            .putExtra(CordnService.EXTRA_INSTANCE_ID, "default").putExtra(CordnService.EXTRA_STOP_COMMITTED, true), 0, 2)
+        assertEquals(1, fake.starts.get()); assertTrue(ReliabilitySettings.wanted(root, "default"))
+        assertEquals(1L, fake.stopped.count)
+    }
+    @Test fun bootWithOptInStartsWantedInstance() {
+        CoordinationLocks.control(root, "default") { ReliabilitySettings.save(root, "default", "balanced", true) }
+        wanted(true)
+        service.onStartCommand(Intent(service, TestCoordinatorService::class.java).setAction(CordnService.ACTION_BOOT_RESUME), 0, 1)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2))
+        assertTrue(fake.entered.await(5, TimeUnit.SECONDS)); assertEquals(1, fake.starts.get())
+        stop()
+    }
+    @Test fun stickyRestoreDoesNotStartStoppedInstance() {
+        wanted(false); service.onStartCommand(null, 0, 1)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2))
+        assertEquals(0, fake.starts.get()); assertFalse(ReliabilitySettings.wanted(root, "default"))
+    }
     @Test fun failedNotificationStopKeepsErrorVisible() {
         start(); TestCoordinatorService.failStop = true
         service.onStartCommand(Intent(service, TestCoordinatorService::class.java).setAction(CordnService.ACTION_STOP), 0, 2)

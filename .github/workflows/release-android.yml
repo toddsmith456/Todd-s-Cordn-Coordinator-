@@ -111,12 +111,25 @@ jobs:
         run: |
           from pathlib import Path
           import xml.etree.ElementTree as ET
+          import os
+          def annotation(message):
+              safe = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print("::error title=Android test diagnostic::" + safe)
           results = Path("apps/cordn-coordinator/src-tauri/plugins/cordn-android-service/android/build/test-results/testDebugUnitTest")
+          failures = 0
           for result in results.glob("TEST-*.xml"):
               root = ET.parse(result).getroot()
               for case in root.findall("testcase"):
                   for failure in case.findall("failure") + case.findall("error"):
-                      print(f"FAILED: {case.get('classname')}::{case.get('name')}\n{failure.text or failure.get('message', '')}")
+                      failures += 1
+                      annotation(f"{case.get('classname')}::{case.get('name')}: {failure.text or failure.get('message', '')}")
+          if not failures:
+              log = Path(os.environ["RUNNER_TEMP"]) / "android-build.log"
+              if log.exists():
+                  lines = log.read_text(errors="replace").splitlines()
+                  for i, line in enumerate(lines):
+                      if any(marker in line for marker in ("What went wrong:", " FAILED", "FAILURE:", "OutOfMemoryError", "Could not resolve")):
+                          annotation("\n".join(lines[max(0, i-2):i+8])[:4000])
       - name: Report build failure diagnostics
         if: failure()
         shell: python
