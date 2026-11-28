@@ -31,11 +31,12 @@ apks = sorted(folder.rglob('*.apk'))
 print('Found APKs:')
 for apk in apks:
     print(f'  {apk} ({apk.stat().st_size} bytes)')
-if not apks:
-    print('Contents of artifacts directory:')
-    for p in sorted(folder.rglob('*')):
-        print(f'  {p}')
-    raise SystemExit('No verified APKs found')
+expected = {f'cordn-coordinator-{tag}-android-{abi}.apk' for abi in ('arm64', 'armv7')}
+if len(apks) != 2 or {p.name for p in apks} != expected:
+    raise SystemExit(f'Expected exactly the verified arm64 and armv7 APKs: {sorted(expected)}')
+checksums = folder / 'SHA256SUMS.txt'
+checksums.write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in apks))
+assets = apks + [checksums]
 
 # find or create release
 release = None
@@ -54,7 +55,7 @@ if release is None:
         'tag_name': tag,
         'name': "Todd's Coordinator " + tag.removeprefix('android-v'),
         'body': body,
-        'draft': False,
+        'draft': True,
         'prerelease': '-' in tag.removeprefix('android-v'),
     }).encode())
     print('Created release', release.get('html_url'))
@@ -64,14 +65,25 @@ release = request(api + '/releases/tags/' + urllib.parse.quote(tag, safe=''))
 uploaded = {a['name']: a for a in release.get('assets', [])}
 upload_base = release['upload_url'].split('{')[0]
 
-for path in apks:
+for path in assets:
     if path.name in uploaded:
-        print('Already uploaded:', path.name)
+        digest = 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
+        if uploaded[path.name].get('digest') != digest:
+            raise SystemExit('Existing release asset differs or has no verified digest: ' + path.name)
+        print('Already uploaded and verified:', path.name)
         continue
     upload = upload_base + '?name=' + urllib.parse.quote(path.name)
     print('Uploading', path.name)
-    request(upload, path.read_bytes(), 'application/vnd.android.package-archive')
+    content_type = 'application/vnd.android.package-archive' if path.suffix == '.apk' else 'text/plain'
+    request(upload, path.read_bytes(), content_type)
     print('Uploaded', path.name)
 
 release = request(api + '/releases/tags/' + urllib.parse.quote(tag, safe=''))
+actual_assets = {a['name']: a for a in release.get('assets', [])}
+for path in assets:
+    expected_digest = 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest()
+    if actual_assets.get(path.name, {}).get('digest') != expected_digest:
+        raise SystemExit('Release asset is missing or its digest does not match: ' + path.name)
+if release.get('draft'):
+    release = request(api + '/releases/' + str(release['id']), json.dumps({'draft': False}).encode(), method='PATCH')
 print('Published:', release.get('html_url'))

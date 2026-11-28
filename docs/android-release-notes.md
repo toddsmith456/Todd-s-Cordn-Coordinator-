@@ -7,7 +7,9 @@
 
 ### Important limitations
 
-Reliability is not a guarantee of uninterrupted operation. Android power restrictions, force-stop, network conditions and relay availability can prevent delivery or automatic restart. A Stop request that cannot be saved because of a storage error must be retried after resolving that error. The cause of the previously reported long-running messaging interruption has not been established.
+Reliability is not a guarantee of uninterrupted operation. Android power restrictions, force-stop, network conditions and relay availability can prevent delivery or automatic restart; scheduled restarts require Android's Alarms & reminders permission and may be delayed by the system. A Stop request that cannot be saved because of a storage error must be retried after resolving that error. The cause of the previously reported long-running messaging interruption has not been established.
+
+Existing subscription queues and backlog fetches are not memory-bounded. A very large backlog or slow consumer can increase memory usage; this release does not silently drop messages to enforce a limit.
 
 ### Install / update
 

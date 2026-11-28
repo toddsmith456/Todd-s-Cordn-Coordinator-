@@ -186,6 +186,8 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - name: Test Android release publisher
+        run: python scripts/test-publish-android-release.py
       - name: Publish APKs and checksums
         env:
           GH_TOKEN: ${{ github.token }}

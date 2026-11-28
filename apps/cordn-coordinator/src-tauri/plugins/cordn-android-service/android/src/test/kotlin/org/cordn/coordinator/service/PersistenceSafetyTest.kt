@@ -101,4 +101,19 @@ class PersistenceSafetyTest {
             assertFalse(File(dir, "cordn-identity.json").exists())
         }
     }
+    @Test fun unreadableKeystoreDoesNotReplaceStoredIdentity() {
+        val dir = InstanceRegistry.instanceDir(root, "default")
+        val identity = File(dir, "cordn-identity.json")
+        val data = """{"ciphertext":"AA==","iv":"AAAAAAAAAAAAAAAA"}"""
+        identity.writeText(data)
+        try { IdentityStore(org.robolectric.RuntimeEnvironment.getApplication(), dir).getOrCreate(null); fail("unavailable key must not create identity") }
+        catch (_: Exception) { assertEquals(data, identity.readText()) }
+    }
+    @Test fun desiredStateRecoversAtomicBackupAfterInterruptedWrite() {
+        CoordinationLocks.control(root, "default") { ReliabilitySettings.setWanted(root, "default", true) }
+        val f = File(InstanceRegistry.instanceDir(root, "default"), "desired-running.json")
+        val backup = File(f.path + ".bak"); assertTrue(f.renameTo(backup)); f.writeText("{interrupted")
+        assertTrue(ReliabilitySettings.wanted(root, "default"))
+        assertFalse(backup.exists()); assertTrue(f.readText().contains("true"))
+    }
 }

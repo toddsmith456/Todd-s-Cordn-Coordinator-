@@ -29,6 +29,7 @@ internal class FakeNative : NativeCoordinator {
     val peakActive = AtomicInteger()
     @Volatile var releaseExit = CountDownLatch(0)
     @Volatile var fail = false
+    @Volatile var failure = """{"kind":"transient","message":"transport stopped"}"""
     override fun prepareStart(instanceId: String) = Unit
     override fun networkChanged(instanceId: String) = Unit
     override fun stopCoordinator(instanceId: String) { stopped.countDown() }
@@ -39,18 +40,21 @@ internal class FakeNative : NativeCoordinator {
         if (!fail) stopped.await(10, TimeUnit.SECONDS)
         releaseExit.await(10, TimeUnit.SECONDS)
         active.decrementAndGet(); exited.countDown()
-        return if (fail) """{"kind":"transient","message":"transport stopped"}""" else null
+        return if (fail) failure else null
     }
 }
 
 internal class TestCoordinatorService : CordnService() {
-    companion object { lateinit var fake: FakeNative; var failStop = false }
+    companion object { lateinit var fake: FakeNative; var failStop = false; var failLoad = false }
     override fun persistStop(instanceId: String) {
         if (failStop) throw java.io.IOException("injected failure")
         super.persistStop(instanceId)
     }
     override fun createNative(): NativeCoordinator = fake
-    override fun loadWorkerInputs(instanceId: String, instanceDir: File, intent: Intent?): Pair<String, String> = "{}" to "test-only"
+    override fun loadWorkerInputs(instanceId: String, instanceDir: File, intent: Intent?): Pair<String, String> {
+        if (failLoad) throw java.io.IOException("injected storage failure")
+        return "{}" to "test-only"
+    }
 }
 
 @RunWith(RobolectricTestRunner::class)
@@ -63,7 +67,7 @@ class ServiceLifecycleTest {
     private val root get() = RuntimeEnvironment.getApplication().noBackupFilesDir
     @Before fun setUp() {
         root.deleteRecursively(); root.mkdirs()
-        fake = FakeNative(); TestCoordinatorService.fake = fake; TestCoordinatorService.failStop = false
+        fake = FakeNative(); TestCoordinatorService.fake = fake; TestCoordinatorService.failStop = false; TestCoordinatorService.failLoad = false
         controller = Robolectric.buildService(TestCoordinatorService::class.java).create()
         service = controller.get()
     }
@@ -165,6 +169,26 @@ class ServiceLifecycleTest {
         wanted(false); service.onStartCommand(null, 0, 1)
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2))
         assertEquals(0, fake.starts.get()); assertFalse(ReliabilitySettings.wanted(root, "default"))
+    }
+    @Test fun fatalWorkerFailureBlocksAutomaticRetryAndPreservesData() {
+        val data = File(InstanceRegistry.instanceDir(root, "default"), "cordn.sqlite")
+        data.writeText("test data")
+        fake.fail = true; fake.failure = """{"kind":"fatal","message":"fatal storage error"}"""
+        start(); assertTrue(fake.exited.await(5, TimeUnit.SECONDS)); waitUntil { workerReleased() }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(10))
+        assertEquals(1, fake.starts.get()); assertFalse(ReliabilitySettings.wanted(root, "default"))
+        assertEquals("test data", data.readText()); assertEquals("error", status().getString("state"))
+    }
+    @Test fun startupStorageFailureBlocksRetryAndPreservesIdentityAndDatabase() {
+        val dir = InstanceRegistry.instanceDir(root, "default")
+        val identity = File(dir, "cordn-identity.json"); identity.writeText("encrypted identity")
+        val database = File(dir, "cordn.sqlite"); database.writeText("database")
+        TestCoordinatorService.failLoad = true; wanted(true)
+        service.onStartCommand(Intent(service, TestCoordinatorService::class.java).putExtra(CordnService.EXTRA_INSTANCE_ID, "default"), 0, 1)
+        waitUntil { runCatching { status().optString("state") == "error" }.getOrDefault(false) }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(10))
+        assertFalse(ReliabilitySettings.wanted(root, "default")); assertEquals(0, fake.starts.get())
+        assertEquals("encrypted identity", identity.readText()); assertEquals("database", database.readText())
     }
     @Test fun failedNotificationStopKeepsErrorVisible() {
         start(); TestCoordinatorService.failStop = true
