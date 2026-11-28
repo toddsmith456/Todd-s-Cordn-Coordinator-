@@ -521,3 +521,56 @@ async fn sqlite_restart_replays_unseen_cursors_then_continues_live() {
     drop(second);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// `exit` skips Rust destructors: exercise reopening committed WAL data after an
+/// abrupt process exit, without claiming to simulate hardware power failure.
+#[test]
+fn sqlite_committed_messages_survive_abrupt_process_exit() {
+    use cordn_core::{SqliteCoordinatorStorage, Synchronous};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if let Some(path) = std::env::var_os("CORDN_TEST_ABORT_DB") {
+        let storage =
+            SqliteCoordinatorStorage::open(Some(path.to_str().unwrap()), Synchronous::Normal)
+                .unwrap();
+        let coordinator = Coordinator::new(CoordinatorOptions {
+            storage: Some(Arc::new(storage)),
+            cleanup_interval_ms: Some(0),
+            ..CoordinatorOptions::default()
+        });
+        post(&coordinator, "test-group", b"committed-before-exit");
+        std::process::exit(0); // intentionally skips destructors and connection close
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("cordn-crash-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("data.sqlite");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sqlite_committed_messages_survive_abrupt_process_exit",
+        ])
+        .env("CORDN_TEST_ABORT_DB", &path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let storage =
+        SqliteCoordinatorStorage::open(Some(path.to_str().unwrap()), Synchronous::Normal).unwrap();
+    let coordinator = Coordinator::new(CoordinatorOptions {
+        storage: Some(Arc::new(storage)),
+        cleanup_interval_ms: Some(0),
+        ..CoordinatorOptions::default()
+    });
+    let messages = coordinator
+        .fetch_group_messages("test-group", None)
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].opaque_message, b"committed-before-exit");
+    coordinator.close();
+    drop(coordinator);
+    std::fs::remove_dir_all(dir).unwrap();
+}
