@@ -21,12 +21,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal class CordnService : Service() {
+internal open class CordnService : Service() {
     private data class Worker(
         val instanceId: String,
         val running: AtomicBoolean = AtomicBoolean(false),
         val recoveryPolicy: RecoveryPolicy = RecoveryPolicy(),
         var recoveryPending: Boolean = false,
+        var stopPersistenceFailed: Boolean = false,
         var restartRequested: Boolean = false,
         var restartWakeLock: PowerManager.WakeLock? = null,
         var notificationText: String = "Starting coordinator…",
@@ -45,7 +46,8 @@ internal class CordnService : Service() {
         var lease: CoordinationLocks.Lease? = null,
     )
 
-    private val native = CordnNative()
+    protected open fun createNative(): NativeCoordinator = CordnNative()
+    private val native: NativeCoordinator by lazy { createNative() }
     private val workers = ConcurrentHashMap<String, Worker>()
     private val handler = Handler(Looper.getMainLooper())
     private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
@@ -161,9 +163,10 @@ internal class CordnService : Service() {
                         // Skip a queued Stop superseded by a later explicit Start.
                         if (intent.getBooleanExtra(EXTRA_STOP_COMMITTED, false)) {
                             if (ReliabilitySettings.wanted(noBackupFilesDir, id)) return@control
-                        } else ReliabilitySettings.setWanted(noBackupFilesDir, id, false)
+                        } else persistStop(id)
                         val w = workers[id] ?: return@control
                         RecoveryJournal.record(InstanceRegistry.instanceDir(noBackupFilesDir, id), "stop")
+                        w.stopPersistenceFailed = false
                         w.transitionEpoch++
                         w.recoveryPolicy.stopped = true
                         w.recoveryPending = false
@@ -173,6 +176,7 @@ internal class CordnService : Service() {
                     }
                 } catch (e: Exception) {
                     workers[id]?.let { w ->
+                        w.stopPersistenceFailed = true
                         w.transitionEpoch++; w.recoveryPolicy.stopped = true; w.recoveryPending = false; w.restartRequested = false
                         if (w.running.get()) native.stopCoordinator(id)
                     }
@@ -199,6 +203,7 @@ internal class CordnService : Service() {
             if (worker.recoveryPolicy.stopped) worker.restartRequested = true
         }
         worker.transitionEpoch++
+        worker.stopPersistenceFailed = false
         worker.recoveryPolicy.stopped = false
         worker.recoveryPending = false
         worker.recoveryPolicy.reset()
@@ -245,10 +250,7 @@ internal class CordnService : Service() {
                 val error = try {
                     val inputs = CoordinationLocks.control(noBackupFilesDir, instanceId) {
                         if (!ReliabilitySettings.wanted(noBackupFilesDir, instanceId)) null else {
-                            instanceDir.mkdirs()
-                            val config = intent?.getStringExtra(EXTRA_CONFIG)?.also { persistConfig(instanceId, it) } ?: readConfig(instanceId)
-                            val key = IdentityStore(this, instanceDir, IdentityStore.aliasFor(instanceId)).getOrCreate(intent?.getStringExtra(EXTRA_PRIVATE_KEY))
-                            config to key
+                            loadWorkerInputs(instanceId, instanceDir, intent)
                         }
                     }
                     if (inputs == null) null else native.runCoordinator(instanceId, inputs.first, inputs.second, instanceDir.absolutePath, runtimeWorkers)
@@ -306,7 +308,9 @@ internal class CordnService : Service() {
                             }
                         }
                     } else {
-                        if (error != null && !worker.recoveryPolicy.stopped) writeStatus(instanceId, "error", NativeFailure.parse(error).message) else writeStatus(instanceId, "stopped")
+                        if (worker.stopPersistenceFailed) writeStatus(instanceId, "error", "Stop could not be saved; check device storage and retry Stop")
+                        else if (error != null && !worker.recoveryPolicy.stopped) writeStatus(instanceId, "error", NativeFailure.parse(error).message)
+                        else writeStatus(instanceId, "stopped")
                         releaseRestartWakeLock(worker)
                         maybeStopService()
                     }
@@ -462,6 +466,15 @@ internal class CordnService : Service() {
                 NotificationChannel(CHANNEL_ID, "Cordn coordinator", NotificationManager.IMPORTANCE_LOW),
             )
         }
+    }
+
+    protected open fun persistStop(instanceId: String) = ReliabilitySettings.setWanted(noBackupFilesDir, instanceId, false)
+
+    protected open fun loadWorkerInputs(instanceId: String, instanceDir: File, intent: Intent?): Pair<String, String> {
+        instanceDir.mkdirs()
+        val config = intent?.getStringExtra(EXTRA_CONFIG)?.also { persistConfig(instanceId, it) } ?: readConfig(instanceId)
+        val key = IdentityStore(this, instanceDir, IdentityStore.aliasFor(instanceId)).getOrCreate(intent?.getStringExtra(EXTRA_PRIVATE_KEY))
+        return config to key
     }
 
     private fun persistConfig(instanceId: String, value: String) {
