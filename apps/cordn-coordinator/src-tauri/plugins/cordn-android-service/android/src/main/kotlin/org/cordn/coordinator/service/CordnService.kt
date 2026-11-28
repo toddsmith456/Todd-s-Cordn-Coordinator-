@@ -148,6 +148,7 @@ internal open class CordnService : Service() {
                     .apply { acquire(120_000L) }
                 writeStatus(instanceId, "stopping")
                 native.stopCoordinator(instanceId)
+                reportBlockedRestartAfterDeadline(w)
             } else if (w == null || !w.running.get()) {
                 maybeStopService()
             }
@@ -372,14 +373,21 @@ internal open class CordnService : Service() {
             worker.restartRequested = true; RecoveryJournal.record(dir, "restart")
             worker.notificationText = "Recovering coordinator…"
             writeStatus(worker.instanceId, "stopping"); native.stopCoordinator(worker.instanceId)
-            val generation = worker.generation
-            handler.postDelayed({
-                if (worker.generation == generation && worker.running.get() && worker.restartRequested) {
-                    RecoveryJournal.record(dir, "blocked")
-                    worker.notificationText = "Recovery blocked — open app to check"; updateNotification()
-                }
-            }, 120_000L)
+            reportBlockedRestartAfterDeadline(worker)
         }
+    }
+
+    private fun reportBlockedRestartAfterDeadline(worker: Worker) {
+        val generation = worker.generation
+        val epoch = worker.transitionEpoch
+        handler.postDelayed({
+            if (worker.generation == generation && worker.transitionEpoch == epoch && worker.running.get() && worker.restartRequested) {
+                RecoveryJournal.record(InstanceRegistry.instanceDir(noBackupFilesDir, worker.instanceId), "blocked")
+                worker.notificationText = "Recovery blocked — open app to check"
+                writeStatus(worker.instanceId, "error", "Recovery blocked: coordinator did not stop; no second worker was started")
+                updateNotification()
+            }
+        }, 120_000L)
     }
 
     private fun anyRunning(): Boolean = workers.values.any { it.running.get() || it.recoveryPending }

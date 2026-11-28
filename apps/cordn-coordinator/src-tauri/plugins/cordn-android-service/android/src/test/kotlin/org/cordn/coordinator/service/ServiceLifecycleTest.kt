@@ -142,4 +142,16 @@ class ServiceLifecycleTest {
         assertEquals("error", status.getString("state"))
         assertTrue(status.getString("lastError").contains("Stop could not be saved"))
     }
+    @Test fun stuckScheduledRestartReportsBlockedWithoutStartingSecondWorker() {
+        fake.releaseExit = CountDownLatch(1)
+        RestartSchedule.save(service, "default", true, listOf("03:00"), true)
+        start()
+        service.onStartCommand(Intent(service, TestCoordinatorService::class.java).setAction(CordnService.ACTION_RESTART)
+            .putExtra(CordnService.EXTRA_INSTANCE_ID, "default"), 0, 2)
+        assertTrue(fake.stopped.await(5, TimeUnit.SECONDS))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(121))
+        assertEquals(1, fake.starts.get()); assertEquals(1, fake.peakActive.get())
+        assertEquals("error", status().getString("state"))
+        assertTrue(status().getString("lastError").contains("Recovery blocked"))
+    }
 }

@@ -104,7 +104,19 @@ jobs:
         working-directory: apps/cordn-coordinator/src-tauri/gen/android
         run: |
           set -o pipefail
-          ./gradlew :tauri-plugin-cordn-android-service:testDebugUnitTest 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+          ./gradlew :tauri-plugin-cordn-android-service:testDebugUnitTest --stacktrace 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+      - name: Report Android test failures
+        if: failure()
+        shell: python
+        run: |
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          results = Path("apps/cordn-coordinator/src-tauri/plugins/cordn-android-service/android/build/test-results/testDebugUnitTest")
+          for result in results.glob("TEST-*.xml"):
+              root = ET.parse(result).getroot()
+              for case in root.findall("testcase"):
+                  for failure in case.findall("failure") + case.findall("error"):
+                      print(f"FAILED: {case.get('classname')}::{case.get('name')}\n{failure.text or failure.get('message', '')}")
       - name: Report build failure diagnostics
         if: failure()
         shell: python

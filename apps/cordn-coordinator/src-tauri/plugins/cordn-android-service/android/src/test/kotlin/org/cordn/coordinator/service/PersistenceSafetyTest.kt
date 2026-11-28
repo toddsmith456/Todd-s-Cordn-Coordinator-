@@ -84,4 +84,21 @@ class PersistenceSafetyTest {
             assertEquals("existing data", File(InstanceRegistry.instanceDir(root, "default"), "cordn.sqlite").readText())
         }
     }
+    @Test fun corruptIdentityIsPreservedAndNotRegenerated() {
+        val dir = InstanceRegistry.instanceDir(root, "default")
+        val identity = File(dir, "cordn-identity.json"); identity.writeText("{corrupt identity")
+        val store = IdentityStore(org.robolectric.RuntimeEnvironment.getApplication(), dir)
+        try { store.getOrCreate(null); fail("corrupt identity must fail closed") }
+        catch (e: IllegalStateException) { assertTrue(e.message!!.contains("preserved")); assertEquals("{corrupt identity", identity.readText()) }
+    }
+    @Test fun absentIdentityWithExistingDatabaseNeverCreatesAnotherIdentity() {
+        val dir = InstanceRegistry.instanceDir(root, "default")
+        val db = File(dir, "cordn.sqlite"); db.writeText("existing database")
+        val store = IdentityStore(org.robolectric.RuntimeEnvironment.getApplication(), dir)
+        try { store.getOrCreate(null); fail("missing identity with database must fail closed") }
+        catch (e: IllegalStateException) {
+            assertTrue(e.message!!.contains("not replaced")); assertEquals("existing database", db.readText())
+            assertFalse(File(dir, "cordn-identity.json").exists())
+        }
+    }
 }
