@@ -45,9 +45,11 @@ async fn client_can_abort_and_resume_group_stream_by_cursor() {
     )
     .await
     .unwrap();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let server_shutdown = shutdown.clone();
     let server = tokio::spawn(async move {
         CordnServer::new(adapter)
-            .serve(transport)
+            .serve_with_ct(transport, server_shutdown)
             .await
             .unwrap()
             .waiting()
@@ -134,7 +136,12 @@ async fn client_can_abort_and_resume_group_stream_by_cursor() {
     .unwrap();
     assert_eq!(two["msg_64"], "dHdv");
     assert!(two["cursor"].as_i64().unwrap() > cursor);
-    resumed.abort(Some("done".into())).await;
+    // An orderly server shutdown must also release a still-active subscriber.
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while coordinator.get_active_subscription_count() != 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -143,6 +150,5 @@ async fn client_can_abort_and_resume_group_stream_by_cursor() {
     .await
     .unwrap();
     let _ = client.cancel().await;
-    server.abort();
     coordinator.close();
 }
