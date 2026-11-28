@@ -501,3 +501,111 @@ async fn e2e_multi_client_no_crosstalk() {
     client2.cancel().await.expect("client2 cancel");
     server_handle.abort();
 }
+
+// Regression: an immediately responding relay can send events during subscribe,
+// before an independently spawned task has had any chance to run.
+struct ReceiverFirstPool {
+    inner: MockRelayPool,
+    receiver_registered: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl RelayPoolTrait for ReceiverFirstPool {
+    async fn connect(&self, urls: &[String]) -> contextvm_sdk::core::error::Result<()> {
+        self.inner.connect(urls).await
+    }
+    async fn disconnect(&self) -> contextvm_sdk::core::error::Result<()> {
+        self.inner.disconnect().await
+    }
+    async fn publish_event(
+        &self,
+        event: &nostr_sdk::prelude::Event,
+    ) -> contextvm_sdk::core::error::Result<nostr_sdk::prelude::EventId> {
+        self.inner.publish_event(event).await
+    }
+    async fn publish(
+        &self,
+        builder: nostr_sdk::prelude::EventBuilder,
+    ) -> contextvm_sdk::core::error::Result<nostr_sdk::prelude::EventId> {
+        self.inner.publish(builder).await
+    }
+    async fn sign(
+        &self,
+        builder: nostr_sdk::prelude::EventBuilder,
+    ) -> contextvm_sdk::core::error::Result<nostr_sdk::prelude::Event> {
+        self.inner.sign(builder).await
+    }
+    async fn signer(
+        &self,
+    ) -> contextvm_sdk::core::error::Result<Arc<dyn nostr_sdk::prelude::NostrSigner>> {
+        self.inner.signer().await
+    }
+    fn notifications(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<nostr_sdk::prelude::RelayPoolNotification> {
+        let receiver = self.inner.notifications();
+        self.receiver_registered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        receiver
+    }
+    async fn public_key(
+        &self,
+    ) -> contextvm_sdk::core::error::Result<nostr_sdk::prelude::PublicKey> {
+        self.inner.public_key().await
+    }
+    async fn subscribe(
+        &self,
+        filters: Vec<nostr_sdk::prelude::Filter>,
+    ) -> contextvm_sdk::core::error::Result<()> {
+        assert!(
+            self.receiver_registered
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "notification receiver must exist before subscribe can deliver events"
+        );
+        self.inner.subscribe(filters).await
+    }
+    async fn publish_to(
+        &self,
+        urls: &[String],
+        builder: nostr_sdk::prelude::EventBuilder,
+    ) -> contextvm_sdk::core::error::Result<nostr_sdk::prelude::EventId> {
+        self.inner.publish_to(urls, builder).await
+    }
+    async fn fetch_events(
+        &self,
+        filters: Vec<nostr_sdk::prelude::Filter>,
+        timeout: Duration,
+    ) -> contextvm_sdk::core::error::Result<Vec<nostr_sdk::prelude::Event>> {
+        self.inner.fetch_events(filters, timeout).await
+    }
+}
+
+#[tokio::test]
+async fn client_and_server_listen_before_relay_can_deliver() {
+    let (client_pool, server_pool) = MockRelayPool::create_pair();
+    let server_key = server_pool.mock_public_key().to_hex();
+    let guard = |inner| {
+        Arc::new(ReceiverFirstPool {
+            inner,
+            receiver_registered: std::sync::atomic::AtomicBool::new(false),
+        }) as Arc<dyn RelayPoolTrait>
+    };
+    let mut server = NostrServerTransport::with_relay_pool(
+        NostrServerTransportConfig::default(),
+        guard(server_pool),
+    )
+    .await
+    .unwrap();
+    let mut client = NostrClientTransport::with_relay_pool(
+        NostrClientTransportConfig::default()
+            .with_server_pubkey(server_key)
+            .with_relay_urls(vec!["wss://mock.relay".into()]),
+        guard(client_pool),
+    )
+    .await
+    .unwrap();
+    server.start().await.unwrap();
+    client.start().await.unwrap();
+    client.close().await.unwrap();
+    server.close().await.unwrap();
+}

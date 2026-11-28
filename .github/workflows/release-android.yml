@@ -1,8 +1,8 @@
 name: Release (Android)
 
 # Android lane: triggered by `android-vX.Y.Z` tags (prerelease: hyphenated,
-# e.g. `android-v0.6.0-next.1`). Builds, signs, and attaches arm64, armv7, and x86_64
-# APK to its own GitHub Release. The tag semver is the app's versionName —
+# e.g. `android-v0.6.0-next.1`). Builds, signs, and attaches arm64 and armv7
+# APKs to its own GitHub Release. The tag semver is the app's versionName —
 # the app versioning is independent of the server lane's parity `v*` tags.
 
 on:
@@ -14,6 +14,16 @@ permissions:
   contents: read
 
 jobs:
+  sdk-regression:
+    name: SDK compatibility tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test relay and transport compatibility
+        working-directory: vendor/contextvm-sdk
+        run: cargo test --features test-utils
+
   android:
     name: build (Android ${{ matrix.abi }} APK)
     runs-on: ubuntu-24.04
@@ -190,7 +200,7 @@ jobs:
   release:
     # Beta builds are distributed as Actions artifacts only, not public releases.
     if: ${{ !contains(github.ref_name, '-beta.') }}
-    needs: [android]
+    needs: [android, sdk-regression]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

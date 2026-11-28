@@ -622,6 +622,10 @@ impl NostrClientTransport {
             "Client transport started"
         );
 
+        // Register the receiver before subscribing: relays may immediately send
+        // replayed or live events, and broadcast receivers cannot recover earlier sends.
+        let notifications = self.base.relay_pool.notifications();
+
         self.base
             .subscribe_for_pubkey(&pubkey)
             .await
@@ -664,6 +668,7 @@ impl NostrClientTransport {
         self.event_loop_handle = Some(tokio::spawn(async move {
             Self::event_loop(
                 relay_pool,
+                notifications,
                 pending,
                 server_pubkey,
                 tx,
@@ -1265,6 +1270,7 @@ impl NostrClientTransport {
     #[allow(clippy::too_many_arguments)]
     async fn event_loop(
         relay_pool: Arc<dyn RelayPoolTrait>,
+        mut notifications: tokio::sync::broadcast::Receiver<RelayPoolNotification>,
         pending: ClientCorrelationStore,
         server_pubkey: PublicKey,
         tx: tokio::sync::mpsc::UnboundedSender<JsonRpcMessage>,
@@ -1285,7 +1291,6 @@ impl NostrClientTransport {
         timeout: Duration,
         cancel: CancellationToken,
     ) {
-        let mut notifications = relay_pool.notifications();
         // Sweep interval: half the timeout, clamped to [1s, 30s].
         let sweep_interval = (timeout / 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
         let mut sweep_timer =

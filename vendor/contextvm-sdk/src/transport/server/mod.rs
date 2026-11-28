@@ -806,6 +806,10 @@ impl NostrServerTransport {
             "Server transport started"
         );
 
+        // Register the receiver before subscribing: relays may immediately send
+        // replayed or live events, and broadcast receivers cannot recover earlier sends.
+        let notifications = self.base.relay_pool.notifications();
+
         self.base
             .subscribe_for_pubkey(&pubkey)
             .await
@@ -860,6 +864,7 @@ impl NostrServerTransport {
         let event_loop_handle = tokio::spawn(async move {
             Self::event_loop(
                 relay_pool,
+                notifications,
                 sessions,
                 event_routes,
                 request_wrap_kinds,
@@ -2318,6 +2323,7 @@ impl NostrServerTransport {
     #[allow(clippy::too_many_arguments)]
     async fn event_loop(
         relay_pool: Arc<dyn RelayPoolTrait>,
+        mut notifications: tokio::sync::broadcast::Receiver<RelayPoolNotification>,
         sessions: SessionStore,
         event_routes: ServerEventRouteStore,
         request_wrap_kinds: Arc<RwLock<HashMap<String, Option<u16>>>>,
@@ -2339,8 +2345,6 @@ impl NostrServerTransport {
         tag_sources: ResponseTagSources,
         health: ServerHealth,
     ) {
-        let mut notifications = relay_pool.notifications();
-
         // CEP-22: receiver-side watchdog sweep. Same clamp formula as the
         // client's correlation sweep; the arm is disabled entirely when the
         // feature is off or the deadline is 0 (no watchdog).
