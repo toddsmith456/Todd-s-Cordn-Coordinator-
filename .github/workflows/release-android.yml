@@ -165,6 +165,9 @@ jobs:
           printf '%s\n' "$details"
           package="$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$output" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
           test "$package" = "com.toddsmith456.cordn.coordinator" || { echo "Unexpected APK package: $package" >&2; exit 1; }
+          version="$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$output" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p")"
+          test "$version" = "$CORDN_ANDROID_VERSION_NAME" || { echo "Unexpected APK version: $version" >&2; exit 1; }
+          python ../../scripts/verify-android-abi.py "$output" "${{ matrix.abi }}"
           actual="$(printf '%s\n' "$details" | awk -F': ' '/Signer #1 certificate SHA-256 digest/{print $2}')"
           expected="80f84f7d629664ebeca758e31b8a1e712c10d89f6efebec4dca2bb37ef0997d2"
           test "$actual" = "$expected" || { echo "APK was not signed by the Todd fork release key" >&2; exit 1; }
