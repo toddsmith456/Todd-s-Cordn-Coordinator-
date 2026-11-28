@@ -72,7 +72,6 @@ internal open class CordnService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        InstanceRegistry.ensure(noBackupFilesDir)
         createNotificationChannel()
         handler.post(healthTick)
         val manager = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
@@ -102,8 +101,15 @@ internal open class CordnService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
-        InstanceRegistry.ensure(noBackupFilesDir)
+        // Promote before registry recovery/migration, which may copy a large
+        // database and otherwise exceed Android's foreground-start deadline.
         promoteToForeground()
+        try { InstanceRegistry.ensure(noBackupFilesDir) }
+        catch (_: Exception) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelfResult(lastStartId)
+            return START_NOT_STICKY // preserve data; a corrupt registry must not cause a restart loop
+        }
 
         if (intent == null || intent.action == ACTION_BOOT_RESUME) {
             val boot = intent?.action == ACTION_BOOT_RESUME

@@ -66,7 +66,7 @@ class ServiceLifecycleTest {
     private lateinit var fake: FakeNative
     private val root get() = RuntimeEnvironment.getApplication().noBackupFilesDir
     @Before fun setUp() {
-        root.deleteRecursively(); root.mkdirs()
+        root.deleteRecursively(); root.mkdirs(); InstanceRegistry.ensure(root)
         fake = FakeNative(); TestCoordinatorService.fake = fake; TestCoordinatorService.failStop = false; TestCoordinatorService.failLoad = false
         controller = Robolectric.buildService(TestCoordinatorService::class.java).create()
         service = controller.get()
@@ -190,6 +190,13 @@ class ServiceLifecycleTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(10))
         assertEquals(1, fake.starts.get()); assertFalse(ReliabilitySettings.wanted(root, "default"))
         assertEquals("test data", data.readText()); assertEquals("error", status().getString("state"))
+    }
+    @Test fun corruptRegistryAfterForegroundStartDoesNotLoopOrReplaceData() {
+        val registry = InstanceRegistry.instancesFile(root); registry.writeText("{corrupt")
+        val result = service.onStartCommand(Intent(service, TestCoordinatorService::class.java)
+            .putExtra(CordnService.EXTRA_INSTANCE_ID, "default"), 0, 1)
+        assertEquals(android.app.Service.START_NOT_STICKY, result)
+        assertEquals("{corrupt", registry.readText()); assertEquals(0, fake.starts.get())
     }
     @Test fun startupStorageFailureBlocksRetryAndPreservesIdentityAndDatabase() {
         val dir = InstanceRegistry.instanceDir(root, "default")
