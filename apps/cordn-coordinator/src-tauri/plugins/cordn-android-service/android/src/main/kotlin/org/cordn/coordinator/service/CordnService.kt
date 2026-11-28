@@ -51,6 +51,7 @@ internal class CordnService : Service() {
     private var lastNetwork: android.net.Network? = null
     private var networkValidated = false
     private var destroyed = false
+    private var lastStartId = 0
     private var previousElapsed = android.os.SystemClock.elapsedRealtime()
     private var previousUptime = android.os.SystemClock.uptimeMillis()
 
@@ -97,6 +98,7 @@ internal class CordnService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         InstanceRegistry.ensure(noBackupFilesDir)
         promoteToForeground()
 
@@ -178,7 +180,7 @@ internal class CordnService : Service() {
             }
             if (!anyRunning()) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                stopSelfResult(lastStartId)
                 return START_NOT_STICKY
             }
             updateNotification()
@@ -186,10 +188,15 @@ internal class CordnService : Service() {
         }
 
         val worker = workers.getOrPut(instanceId) { Worker(instanceId) }
-        val wanted = runCatching { CoordinationLocks.control(noBackupFilesDir, instanceId) { ReliabilitySettings.wanted(noBackupFilesDir, instanceId) } }.getOrDefault(false)
-        if (!wanted) { maybeStopService(); return if (anyRunning()) START_STICKY else START_NOT_STICKY }
+        val desired = runCatching { CoordinationLocks.control(noBackupFilesDir, instanceId) {
+            ReliabilitySettings.wanted(noBackupFilesDir, instanceId) to ReliabilitySettings.generation(noBackupFilesDir, instanceId)
+        } }.getOrDefault(false to 0L)
+        if (!desired.first) { maybeStopService(); return if (anyRunning()) START_STICKY else START_NOT_STICKY }
         // If a Stop is already in flight, restart only after the old worker exits.
-        if (worker.running.get() && worker.recoveryPolicy.stopped) worker.restartRequested = true
+        if (worker.running.get()) {
+            worker.desiredGeneration = desired.second
+            if (worker.recoveryPolicy.stopped) worker.restartRequested = true
+        }
         worker.transitionEpoch++
         worker.recoveryPolicy.stopped = false
         worker.recoveryPending = false
@@ -224,36 +231,49 @@ internal class CordnService : Service() {
         worker.notificationText = "Starting coordinator…"
         try {
             val instanceDir = InstanceRegistry.instanceDir(noBackupFilesDir, instanceId)
-            instanceDir.mkdirs()
-            val (configJson, privateKey) = CoordinationLocks.control(noBackupFilesDir, instanceId) {
-                check(ReliabilitySettings.wanted(noBackupFilesDir, instanceId)) { "Coordinator was stopped" }
-                val config = intent?.getStringExtra(EXTRA_CONFIG)?.also { persistConfig(instanceId, it) } ?: readConfig(instanceId)
-                val key = IdentityStore(this, instanceDir, IdentityStore.aliasFor(instanceId)).getOrCreate(intent?.getStringExtra(EXTRA_PRIVATE_KEY))
-                config to key
-            }
-            writeStatus(instanceId, "starting")
+            // Prepare the cancellation flag before the worker starts: Stop can then win
+            // even while identity/configuration I/O is still in progress.
             native.prepareStart(instanceId)
+            writeStatus(instanceId, "starting")
             val memory = android.app.ActivityManager.MemoryInfo()
             val manager = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
             manager.getMemoryInfo(memory)
             val runtimeWorkers = ResourceProfile.runtimeWorkers(memory.totalMem, Runtime.getRuntime().availableProcessors(), manager.isLowRamDevice)
             RecoveryJournal.record(instanceDir, "start")
             Thread({
-                val error = try { native.runCoordinator(instanceId, configJson, privateKey, instanceDir.absolutePath, runtimeWorkers) }
-                    catch (_: Throwable) { """{"kind":"fatal","message":"Native coordinator failed; manual attention required"}""" }
+                val error = try {
+                    val inputs = CoordinationLocks.control(noBackupFilesDir, instanceId) {
+                        if (!ReliabilitySettings.wanted(noBackupFilesDir, instanceId)) null else {
+                            instanceDir.mkdirs()
+                            val config = intent?.getStringExtra(EXTRA_CONFIG)?.also { persistConfig(instanceId, it) } ?: readConfig(instanceId)
+                            val key = IdentityStore(this, instanceDir, IdentityStore.aliasFor(instanceId)).getOrCreate(intent?.getStringExtra(EXTRA_PRIVATE_KEY))
+                            config to key
+                        }
+                    }
+                    if (inputs == null) null else native.runCoordinator(instanceId, inputs.first, inputs.second, instanceDir.absolutePath, runtimeWorkers)
+                } catch (e: Throwable) {
+                    val safe = when {
+                        e.message?.startsWith("Stored identity") == true -> "Stored identity is unavailable or unreadable; original data preserved"
+                        e.message?.startsWith("Identity ") == true -> "Identity is missing; existing data was preserved"
+                        else -> "Coordinator startup failed; check identity, configuration, and storage"
+                    }
+                    JSONObject().put("kind", "fatal").put("message", safe).toString()
+                }
                 Handler(Looper.getMainLooper()).post {
                     worker.running.set(false)
                     worker.lease?.close(); worker.lease = null
                     if (destroyed) return@post
                     val stillWanted = runCatching { CoordinationLocks.control(noBackupFilesDir, instanceId) { ReliabilitySettings.wanted(noBackupFilesDir, instanceId) } }.getOrDefault(false)
                     if (!stillWanted) { worker.recoveryPolicy.stopped = true; worker.restartRequested = false; worker.recoveryPending = false }
-                    if (worker.restartRequested && !worker.recoveryPolicy.stopped) {
+                    if (worker.restartRequested && !worker.recoveryPolicy.stopped && (error == null || NativeFailure.parse(error).transient)) {
                         worker.restartRequested = false
                         startWorker(worker, null)
                         Handler(Looper.getMainLooper()).postDelayed({ releaseRestartWakeLock(worker) }, 30_000L)
                     } else if (error != null && !worker.recoveryPolicy.stopped) {
                         val failure = NativeFailure.parse(error)
                         if (!failure.transient) {
+                            RecoveryJournal.record(instanceDir, "startup-error")
+                            worker.restartRequested = false
                             runCatching { CoordinationLocks.control(noBackupFilesDir, instanceId) { ReliabilitySettings.blockIfGeneration(noBackupFilesDir, instanceId, worker.desiredGeneration) } }
                             writeStatus(instanceId, "error", failure.message)
                             releaseRestartWakeLock(worker)
@@ -363,7 +383,7 @@ internal class CordnService : Service() {
         updateNotification()
         if (!anyRunning()) {
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopSelfResult(lastStartId)
         }
     }
 
@@ -513,6 +533,10 @@ internal object InstanceRegistry {
         }
 
         val hasLegacy = listOf("cordn-config.json","cordn-identity.json","cordn-status.json","cordn.sqlite","cordn.log").any { File(root, it).exists() }
+        val existingDirs = instancesDir(root).listFiles()?.filter { it.isDirectory && !it.listFiles().isNullOrEmpty() } ?: emptyList()
+        check(existingDirs.none { it.name != DEFAULT_ID } && (existingDirs.isEmpty() || hasLegacy)) {
+            "Coordinator registry is missing while instance data exists; data was preserved"
+        }
         val id = DEFAULT_ID
         val dir = instanceDir(root, id)
         dir.mkdirs()

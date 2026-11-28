@@ -71,4 +71,13 @@ class PersistenceSafetyTest {
         try { RecoveryJournal.record(dir, "private secret"); fail("arbitrary text must be rejected") }
         catch (_: IllegalArgumentException) { assertFalse(file.readText().contains("private secret")) }
     }
+    @Test fun missingRegistryWithExistingInstanceDataFailsClosed() {
+        File(InstanceRegistry.instanceDir(root, "default"), "cordn.sqlite").writeText("existing data")
+        assertTrue(InstanceRegistry.instancesFile(root).delete())
+        try { InstanceRegistry.ensure(root); fail("must not silently create registry over existing data") }
+        catch (_: IllegalStateException) {
+            assertFalse(InstanceRegistry.instancesFile(root).exists())
+            assertEquals("existing data", File(InstanceRegistry.instanceDir(root, "default"), "cordn.sqlite").readText())
+        }
+    }
 }

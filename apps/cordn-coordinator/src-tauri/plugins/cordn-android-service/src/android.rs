@@ -219,7 +219,13 @@ fn run_coordinator(
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                result = &mut running => break result.map_err(|_| native_failure("transient", "Coordinator transport exited; local recovery may retry")),
+                result = &mut running => {
+                    let stopped = with_instance(instance_id, |rt| rt.stop_requested.load(Ordering::SeqCst));
+                    break match result {
+                        Ok(()) if stopped => Ok(()),
+                        _ => Err(native_failure("transient", "Coordinator transport exited; local recovery may retry")),
+                    };
+                },
                 _ = timer.tick() => {
                     let network_changed = with_instance(instance_id, |rt| rt.network_changed.swap(false, Ordering::Relaxed));
                     if network_changed { health.network_changed(); }

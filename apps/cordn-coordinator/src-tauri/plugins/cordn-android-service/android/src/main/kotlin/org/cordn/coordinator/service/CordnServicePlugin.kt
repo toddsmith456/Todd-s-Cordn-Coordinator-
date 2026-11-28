@@ -117,6 +117,11 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
             CoordinationLocks.control(root(), instanceId) {
                 require(InstanceRegistry.find(root(), instanceId) != null) { "Unknown coordinator" }
                 val wasWanted = ReliabilitySettings.wanted(root(), instanceId)
+                if (!wasWanted) {
+                    val lease = CoordinationLocks.tryLease(root(), instanceId)
+                        ?: throw IllegalStateException("Coordinator is still stopping; wait before starting again")
+                    lease.close()
+                }
                 ReliabilitySettings.setWanted(root(), instanceId, true)
                 try { ContextCompat.startForegroundService(activity, intent) }
                 catch (e: Exception) { ReliabilitySettings.setWanted(root(), instanceId, wasWanted); throw e }
