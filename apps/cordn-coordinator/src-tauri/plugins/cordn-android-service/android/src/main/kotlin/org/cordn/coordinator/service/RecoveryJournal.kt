@@ -1,7 +1,7 @@
 package org.cordn.coordinator.service
 
+import android.util.AtomicFile
 import java.io.File
-import java.io.RandomAccessFile
 
 /** Local bounded journal accepts only fixed categories, never identifiers or messages. */
 internal object RecoveryJournal {
@@ -10,10 +10,17 @@ internal object RecoveryJournal {
         require(category in categories)
         runCatching {
             dir.mkdirs()
-            RandomAccessFile(File(dir, "recovery-events.log"), "rw").use {
-                if (it.length() >= 64 * 1024) it.setLength(0)
-                it.seek(it.length()); it.write("${System.currentTimeMillis()} $category\n".toByteArray(Charsets.UTF_8))
-            }
+            val base = File(dir, "recovery-events.log")
+            val file = AtomicFile(base)
+            val previous = if (base.length() <= 64 * 1024) {
+                try { file.openRead().bufferedReader().use { it.readLines().takeLast(99) } }
+                catch (_: java.io.FileNotFoundException) { emptyList() }
+            } else emptyList()
+            val output = file.startWrite()
+            try {
+                val content = (previous + "${System.currentTimeMillis()} $category").joinToString("\n", postfix = "\n")
+                output.write(content.toByteArray(Charsets.UTF_8)); file.finishWrite(output)
+            } catch (e: Exception) { file.failWrite(output); throw e }
         }
     }
 }
