@@ -454,3 +454,70 @@ async fn close_is_idempotent_and_drops_cleanly() {
     coord.close(); // idempotent
                    // Drop happens at end of scope without panic.
 }
+
+/// A reconnect resumes from the caller's durable cursors after the coordinator
+/// and its SQLite connection have been torn down and created again. This is a
+/// core-level test, not a claim about relay/client reconnection behavior.
+#[tokio::test]
+async fn sqlite_restart_replays_unseen_cursors_then_continues_live() {
+    use cordn_core::{SqliteCoordinatorStorage, Synchronous};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("cordn-resume-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("data.sqlite");
+    let build = || {
+        Coordinator::new(CoordinatorOptions {
+            storage: Some(Arc::new(
+                SqliteCoordinatorStorage::open(Some(path.to_str().unwrap()), Synchronous::Normal)
+                    .unwrap(),
+            )),
+            cleanup_interval_ms: Some(0),
+            ..CoordinatorOptions::default()
+        })
+    };
+    let first = build();
+    let a1 = post(&first, "a", b"a1");
+    let b1 = post(&first, "b", b"b1");
+    let a2 = post(&first, "a", b"a2");
+    first.close();
+    drop(first);
+    let second = build();
+    let mut resumed = second
+        .subscribe_many_group_messages(&[
+            FetchGroupMessagesInput {
+                group_id: "a".into(),
+                after_cursor: Some(a1.cursor),
+            },
+            FetchGroupMessagesInput {
+                group_id: "b".into(),
+                after_cursor: Some(b1.cursor),
+            },
+        ])
+        .unwrap();
+    let replay = tokio::time::timeout(std::time::Duration::from_secs(2), resumed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.cursor, a2.cursor);
+    assert_eq!(replay.opaque_message, b"a2");
+    let b2 = post(&second, "b", b"b2");
+    let live = tokio::time::timeout(std::time::Duration::from_secs(2), resumed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.cursor, b2.cursor);
+    assert_eq!(live.opaque_message, b"b2");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(25), resumed.recv())
+            .await
+            .is_err()
+    );
+    drop(resumed);
+    second.close();
+    drop(second);
+    std::fs::remove_dir_all(dir).unwrap();
+}
