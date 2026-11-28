@@ -29,7 +29,11 @@ class GitHub:
         method, url = req.get_method(), req.full_url
         self.calls.append((method, url))
         if method == 'GET' and '/releases/tags/' in url:
-            if self.release is None: raise urllib.error.HTTPError(url, 404, 'Not Found', {}, io.BytesIO(b'{}'))
+            if self.release is None or self.release.get('draft'): raise urllib.error.HTTPError(url, 404, 'Not Found', {}, io.BytesIO(b'{}'))
+            return Response(self.release)
+        if method == 'GET' and '/releases?per_page=' in url:
+            return Response([self.release] if self.release else [])
+        if method == 'GET' and url.endswith('/releases/123'):
             return Response(self.release)
         if method == 'POST' and url.endswith('/releases'):
             body = json.loads(req.data); assert body['draft'] is True
@@ -66,9 +70,18 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual('PATCH', gh.calls[-1][0])
     def test_existing_mismatched_asset_never_publishes(self):
         gh = GitHub()
-        gh.release = {'id': 123, 'draft': True, 'assets': [{'name': f'cordn-coordinator-{TAG}-android-arm64.apk', 'digest': 'sha256:wrong'}], 'upload_url': 'https://uploads.example/upload{?name,label}', 'html_url': 'https://github.example/release'}
+        gh.release = {'id': 123, 'tag_name': TAG, 'draft': True, 'assets': [{'name': f'cordn-coordinator-{TAG}-android-arm64.apk', 'digest': 'sha256:wrong'}], 'upload_url': 'https://uploads.example/upload{?name,label}', 'html_url': 'https://github.example/release'}
         with self.assertRaises(SystemExit): self.run_script(gh)
         self.assertTrue(gh.release['draft']); self.assertFalse(any(method == 'PATCH' for method, _ in gh.calls))
+    def test_retry_finds_hidden_draft_and_finishes_uploads(self):
+        gh = GitHub(fail_upload=True)
+        with self.assertRaises(urllib.error.HTTPError): self.run_script(gh)
+        self.assertTrue(gh.release['draft'])
+        gh.fail_upload = False
+        self.run_script(gh)
+        self.assertFalse(gh.release['draft'])
+        self.assertEqual(3, len(gh.release['assets']))
+        self.assertEqual(1, sum(method == 'POST' and url.endswith('/releases') for method, url in gh.calls))
     def test_upload_failure_leaves_draft(self):
         gh = GitHub(fail_upload=True)
         with self.assertRaises(urllib.error.HTTPError): self.run_script(gh)
