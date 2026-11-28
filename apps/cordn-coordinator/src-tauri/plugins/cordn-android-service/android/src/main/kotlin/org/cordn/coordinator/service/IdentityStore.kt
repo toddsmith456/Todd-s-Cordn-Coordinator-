@@ -19,6 +19,7 @@ internal class IdentityStore(
     instanceDir: File,
     private val keyAlias: String = KEY_ALIAS_DEFAULT,
 ) {
+    private val directory = instanceDir
     private val file = AtomicFile(File(instanceDir, "cordn-identity.json"))
 
     fun getOrCreate(imported: String?): String {
@@ -40,6 +41,10 @@ internal class IdentityStore(
             )
             return String(cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP)), Charsets.UTF_8)
         }
+
+        check(listOf("cordn.sqlite", "cordn.sqlite-wal").none { File(directory, it).exists() }) { "Identity is missing but coordinator data exists; identity was not replaced" }
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        check(!keyStore.containsAlias(keyAlias)) { "Identity file is missing but its keystore key exists; identity was not replaced" }
 
         val secret = ByteArray(32).also(SecureRandom()::nextBytes).joinToString("") {
             (it.toInt() and 0xff).toString(16).padStart(2, '0')

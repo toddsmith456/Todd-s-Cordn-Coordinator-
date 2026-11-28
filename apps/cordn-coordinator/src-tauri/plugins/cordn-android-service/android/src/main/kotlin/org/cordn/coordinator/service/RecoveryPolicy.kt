@@ -20,7 +20,7 @@ internal class RecoveryPolicy {
     fun scheduleRetry(nowElapsedMs: Long): Long? {
         if (stopped) return null
         // nowElapsedMs kept for API symmetry/future windowing; backoff is streak-based.
-        failureStreak += 1
+        if (failureStreak < Int.MAX_VALUE) failureStreak++
         return delayForAttempt(failureStreak)
     }
 
@@ -40,6 +40,11 @@ internal class RecoveryPolicy {
             1_800_000L,
             3_600_000L,
         )
+
+        internal fun jittered(baseMs: Long, percent: Int): Long {
+            require(percent in 80..120)
+            return baseMs * percent / 100
+        }
 
         internal fun delayForAttempt(attempt: Int): Long {
             if (attempt <= 0) return BACKOFF_MS.first()

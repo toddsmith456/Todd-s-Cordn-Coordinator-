@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.core.content.ContextCompat
 import android.os.Build
 import android.util.AtomicFile
@@ -41,13 +42,18 @@ internal object RestartSchedule {
             val gap = kotlin.math.abs(minutes[0] - minutes[1])
             require(minOf(gap, 1440 - gap) >= 15) { "Keep restarts at least 15 minutes apart" }
         }
-        val data = JSONObject().put("enabled", enabled).put("times", JSONArray(times)).put("hourly", hourly)
-        val f = file(context, instanceId)
-        f.baseFile.parentFile?.mkdirs()
-        val output = f.startWrite()
-        try { output.write(data.toString().toByteArray()); f.finishWrite(output) }
-        catch (error: Exception) { f.failWrite(output); throw error }
-        schedule(context, instanceId)
+        CoordinationLocks.control(context.noBackupFilesDir, "__alarms__") {
+            val ids = InstanceRegistry.list(context.noBackupFilesDir).map { it.getString("id") }
+            require(instanceId in ids) { "Unknown coordinator" }
+            migrateLegacy(context, ids)
+            val data = JSONObject().put("enabled", enabled).put("times", JSONArray(times)).put("hourly", hourly)
+            val f = file(context, instanceId)
+            f.baseFile.parentFile?.mkdirs()
+            val output = f.startWrite()
+            try { output.write(data.toString().toByteArray()); f.finishWrite(output) }
+            catch (error: Exception) { f.failWrite(output); throw error }
+            scheduleOne(context, instanceId)
+        }
     }
 
     fun nextTime(time: String, now: Long = System.currentTimeMillis()): Long {
@@ -76,22 +82,48 @@ internal object RestartSchedule {
     }
 
     private fun pending(context: Context, instanceId: String, index: Int): PendingIntent {
-        val intent = Intent(context, CordnService::class.java)
-            .setAction(CordnService.ACTION_RESTART)
+        val intent = Intent(context, CordnService::class.java).setAction(CordnService.ACTION_RESTART)
+            .setData(Uri.Builder().scheme("cordn-restart").authority(context.packageName).appendPath(instanceId).appendPath(index.toString()).build())
             .putExtra(CordnService.EXTRA_INSTANCE_ID, instanceId)
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val rc = requestCode(instanceId, index)
-        return if (Build.VERSION.SDK_INT >= 26) PendingIntent.getForegroundService(context, rc, intent, flags)
-        else PendingIntent.getService(context, rc, intent, flags)
+        return if (Build.VERSION.SDK_INT >= 26) PendingIntent.getForegroundService(context, index, intent, flags)
+            else PendingIntent.getService(context, index, intent, flags)
+    }
+
+    private fun cancelLegacy(context: Context, instanceId: String, index: Int) {
+        val intent = Intent(context, CordnService::class.java).setAction(CordnService.ACTION_RESTART)
+        val flags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+        val old = if (Build.VERSION.SDK_INT >= 26) PendingIntent.getForegroundService(context, requestCode(instanceId, index), intent, flags)
+            else PendingIntent.getService(context, requestCode(instanceId, index), intent, flags)
+        if (old != null) { context.getSystemService(AlarmManager::class.java).cancel(old); old.cancel() }
+    }
+
+    private fun migrateLegacy(context: Context, ids: List<String>) {
+        val marker = File(context.noBackupFilesDir, ".restart-alarm-v2")
+        if (marker.exists()) return
+        for (id in ids) for (index in 0..1) cancelLegacy(context, id, index)
+        for (id in ids) scheduleOne(context, id)
+        val file = AtomicFile(marker); val out = file.startWrite()
+        try { out.write(byteArrayOf(1)); file.finishWrite(out) } catch (e: Exception) { file.failWrite(out); throw e }
     }
 
     fun schedule(context: Context) {
-        InstanceRegistry.list(context.noBackupFilesDir).forEach { o ->
-            schedule(context, o.optString("id"))
+        CoordinationLocks.control(context.noBackupFilesDir, "__alarms__") {
+            val ids = InstanceRegistry.list(context.noBackupFilesDir).map { it.getString("id") }
+            migrateLegacy(context, ids)
+            for (id in ids) scheduleOne(context, id)
         }
     }
 
     fun schedule(context: Context, instanceId: String) {
+        CoordinationLocks.control(context.noBackupFilesDir, "__alarms__") {
+            val ids = InstanceRegistry.list(context.noBackupFilesDir).map { it.getString("id") }
+            migrateLegacy(context, ids)
+            if (instanceId in ids) scheduleOne(context, instanceId)
+        }
+    }
+
+    private fun scheduleOne(context: Context, instanceId: String) {
         val manager = context.getSystemService(AlarmManager::class.java)
         for (index in 0..1) manager.cancel(pending(context, instanceId, index))
         val data = read(context, instanceId)
@@ -112,7 +144,7 @@ internal object RestartSchedule {
         val times = data.getJSONArray("times")
         val next = if (data.optBoolean("enabled") && allowed(context))
             if (data.optBoolean("hourly", false)) nextHour() else (0 until times.length()).minOf { nextTime(times.getString(it)) } else null
-        val policy = ReliabilitySettings.read(context.noBackupFilesDir, instanceId)
+        val policy = CoordinationLocks.control(context.noBackupFilesDir, instanceId) { ReliabilitySettings.read(context.noBackupFilesDir, instanceId) }
         data.put("recoveryMode", policy.optString("mode", "balanced"))
         data.put("resumeAfterBoot", policy.optBoolean("resumeAfterBoot", false))
         return data.put("nextAlarm", next ?: JSONObject.NULL)
@@ -126,8 +158,10 @@ class RestartScheduleReceiver : BroadcastReceiver() {
             val shouldResume = runCatching {
                 InstanceRegistry.list(context.noBackupFilesDir).any { item ->
                     val id = item.getString("id")
-                    ReliabilitySettings.read(context.noBackupFilesDir, id).optBoolean("resumeAfterBoot", false) &&
-                        ReliabilitySettings.wanted(context.noBackupFilesDir, id)
+                    CoordinationLocks.control(context.noBackupFilesDir, id) {
+                        ReliabilitySettings.read(context.noBackupFilesDir, id).optBoolean("resumeAfterBoot", false) &&
+                            ReliabilitySettings.wanted(context.noBackupFilesDir, id)
+                    }
                 }
             }.getOrDefault(false)
             if (shouldResume) runCatching {

@@ -14,7 +14,7 @@ use cordn_server::{
 };
 use jni::{
     objects::{JObject, JString},
-    sys::jstring,
+    sys::{jint, jstring},
     JNIEnv,
 };
 use tokio::sync::oneshot;
@@ -83,6 +83,7 @@ pub extern "system" fn Java_org_cordn_coordinator_service_CordnNative_runCoordin
     config_json: JString,
     private_key_hex: JString,
     data_dir: JString,
+    runtime_workers: jint,
 ) -> jstring {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let instance_id = jstring_to_string(&mut env, &instance_id)?;
@@ -91,7 +92,7 @@ pub extern "system" fn Java_org_cordn_coordinator_service_CordnNative_runCoordin
         let data_dir = jstring_to_string(&mut env, &data_dir)?;
         let data_dir = Path::new(&data_dir);
         init_logging(data_dir);
-        run_coordinator(&instance_id, &config_json, private_key_hex, data_dir)
+        run_coordinator(&instance_id, &config_json, private_key_hex, data_dir, runtime_workers)
     }))
     .unwrap_or_else(|_| Err("cordn coordinator panicked".into()));
 
@@ -143,14 +144,10 @@ pub extern "system" fn Java_org_cordn_coordinator_service_CordnNative_prepareSta
     });
 }
 
-fn init_logging(data_dir: &Path) {
+fn init_logging(_data_dir: &Path) {
+    // A process-global subscriber cannot isolate instances or bound output safely.
     LOGGING.call_once(|| {
-        if let Ok(file) = std::fs::File::create(data_dir.join("cordn.log")) {
-            let _ = tracing_subscriber::fmt()
-                .with_ansi(false)
-                .with_writer(Mutex::new(file))
-                .try_init();
-        }
+        let _ = tracing_subscriber::fmt().with_ansi(false).with_writer(std::io::sink).try_init();
     });
 }
 
@@ -159,6 +156,7 @@ fn run_coordinator(
     config_json: &str,
     private_key_hex: String,
     data_dir: &Path,
+    runtime_workers: jint,
 ) -> Result<(), String> {
     let already_running = with_instance(instance_id, |rt| rt.running.swap(true, Ordering::SeqCst));
     if already_running {
@@ -190,10 +188,10 @@ fn run_coordinator(
         }
     });
 
-    let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if (1..=2).contains(&runtime_workers) { builder.worker_threads(runtime_workers as usize); }
+    let tokio_runtime = builder.build().map_err(|error| error.to_string())?;
     let result = tokio_runtime.block_on(async {
         let server = runtime::start(server_config)
             .await

@@ -18,11 +18,18 @@ internal object ReliabilitySettings {
         require(mode in setOf("conservative", "balanced", "aggressive")) { "Invalid recovery mode" }
         write(settings(root, id), JSONObject().put("mode", mode).put("resumeAfterBoot", resume))
     }
-    fun wanted(root: File, id: String): Boolean = try {
-        desired(root, id).openRead().bufferedReader().use { JSONObject(it.readText()).getBoolean("running") }
-    } catch (_: java.io.FileNotFoundException) { false }
+    private fun desiredState(root: File, id: String): DesiredState = try {
+        desired(root, id).openRead().bufferedReader().use { DesiredState.parse(JSONObject(it.readText())) }
+    } catch (_: java.io.FileNotFoundException) { DesiredState(false, 0, false) }
+    fun wanted(root: File, id: String): Boolean = desiredState(root, id).wanted
+    fun generation(root: File, id: String): Long = desiredState(root, id).generation
     fun setWanted(root: File, id: String, value: Boolean) {
-        write(desired(root, id), JSONObject().put("running", value))
+        write(desired(root, id), desiredState(root, id).userIntent(value).json())
+    }
+    fun blockIfGeneration(root: File, id: String, generation: Long) {
+        val before = desiredState(root, id)
+        val after = before.block(generation)
+        if (before != after) write(desired(root, id), after.json())
     }
     private fun write(file: AtomicFile, value: JSONObject) {
         file.baseFile.parentFile?.mkdirs()

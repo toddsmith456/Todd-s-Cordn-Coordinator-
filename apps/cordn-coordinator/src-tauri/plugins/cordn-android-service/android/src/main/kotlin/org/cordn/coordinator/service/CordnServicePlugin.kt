@@ -93,8 +93,7 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
             ensure()
             val args = invoke.parseArgs(DeleteInstanceArgs::class.java)
             val id = validId(args.instanceId)
-            if (isInstanceRunning(id)) return invoke.reject("Stop the coordinator before deleting it")
-            InstanceRegistry.remove(root(), id)
+            withStoppedInstance(id) { InstanceRegistry.remove(root(), id) }
             listInstances(invoke)
         } catch (e: Exception) { invoke.reject(e.message ?: e.toString()) }
     }
@@ -115,7 +114,13 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
                 .putExtra(CordnService.EXTRA_CONFIG, configJson)
                 .putExtra(CordnService.EXTRA_INSTANCE_ID, instanceId)
             privateKeyHex?.let { intent.putExtra(CordnService.EXTRA_PRIVATE_KEY, it) }
-            ContextCompat.startForegroundService(activity, intent)
+            CoordinationLocks.control(root(), instanceId) {
+                require(InstanceRegistry.find(root(), instanceId) != null) { "Unknown coordinator" }
+                val wasWanted = ReliabilitySettings.wanted(root(), instanceId)
+                ReliabilitySettings.setWanted(root(), instanceId, true)
+                try { ContextCompat.startForegroundService(activity, intent) }
+                catch (e: Exception) { ReliabilitySettings.setWanted(root(), instanceId, wasWanted); throw e }
+            }
             invoke.resolve(JSObject(statusJson(instanceId, "starting").toString()))
         } catch (e: Exception) { invoke.reject(e.message ?: e.toString()) }
     }
@@ -123,8 +128,13 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
     @Command fun stop(invoke: Invoke) { stopInternal(invoke, defaultId()) }
     @Command fun stopInstance(invoke: Invoke) { try { stopInternal(invoke, validId(invoke.parseArgs(InstanceArgs::class.java).instanceId)) } catch (e: Exception) { invoke.reject(e.message ?: e.toString()) } }
     private fun stopInternal(invoke: Invoke, instanceId: String) {
-        activity.startService(Intent(activity, CordnService::class.java).setAction(CordnService.ACTION_STOP).putExtra(CordnService.EXTRA_INSTANCE_ID, instanceId))
-        invoke.resolve(JSObject(statusJson(instanceId, "stopping").toString()))
+        try {
+            CoordinationLocks.control(root(), instanceId) {
+                ReliabilitySettings.setWanted(root(), instanceId, false)
+                activity.startService(Intent(activity, CordnService::class.java).setAction(CordnService.ACTION_STOP).putExtra(CordnService.EXTRA_INSTANCE_ID, instanceId).putExtra(CordnService.EXTRA_STOP_COMMITTED, true))
+            }
+            invoke.resolve(JSObject(statusJson(instanceId, "stopping").toString()))
+        } catch (e: Exception) { invoke.reject("Could not save or deliver stop: ${e.message}") }
     }
 
     @Command fun status(invoke: Invoke) { invoke.resolve(JSObject(statusJson(defaultId()).toString())) }
@@ -147,9 +157,7 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
             val d = dir(instanceId)
             val databaseFile = File(d, "cordn.sqlite")
             val statusFile = File(d, "cordn-status.json")
-            val logFile = File(d, "cordn.log")
-            val rootLog = File(root(), "cordn.log")
-            response.put("logs", tail(if (logFile.exists()) logFile else rootLog))
+            response.put("logs", tail(File(d, "recovery-events.log")))
             response.put("storageBytes", listOf(databaseFile, File("${databaseFile.path}-wal"), File("${databaseFile.path}-shm")).sumOf { it.length() })
             val running = statusFile.exists() && JSONObject(statusFile.readText()).optString("state") == "running"
             response.put("startedAt", if (running) CoordinatorHealth.read(d)?.optLong("startedAt") ?: JSONObject.NULL else JSONObject.NULL)
@@ -178,26 +186,33 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
     @Command fun flushData(invoke: Invoke) { flushInternal(invoke, defaultId()) }
     @Command fun flushDataInstance(invoke: Invoke) { try { flushInternal(invoke, validId(invoke.parseArgs(InstanceArgs::class.java).instanceId)) } catch (e: Exception) { invoke.reject(e.message ?: e.toString()) } }
     private fun flushInternal(invoke: Invoke, instanceId: String) {
-        if (isInstanceRunning(instanceId)) return invoke.reject("Stop the coordinator before erasing data")
-        deleteDatabase(instanceId)
-        invoke.resolve(JSObject(statusJson(instanceId).toString()))
+        try {
+            withStoppedInstance(instanceId) { deleteDatabase(instanceId) }
+            invoke.resolve(JSObject(statusJson(instanceId).toString()))
+        } catch (e: Exception) { invoke.reject(e.message ?: e.toString()) }
     }
 
     @Command fun resetIdentity(invoke: Invoke) { resetInternal(invoke, defaultId()) }
     @Command fun resetIdentityInstance(invoke: Invoke) { try { resetInternal(invoke, validId(invoke.parseArgs(InstanceArgs::class.java).instanceId)) } catch (e: Exception) { invoke.reject(e.message ?: e.toString()) } }
     private fun resetInternal(invoke: Invoke, instanceId: String) {
-        if (isInstanceRunning(instanceId)) return invoke.reject("Stop the coordinator before resetting the identity")
-        IdentityStore(activity, dir(instanceId), IdentityStore.aliasFor(instanceId)).reset()
-        deleteDatabase(instanceId)
-        File(dir(instanceId), "cordn-status.json").delete()
-        invoke.resolve(JSObject(statusJson(instanceId).toString()))
+        try {
+            withStoppedInstance(instanceId) {
+                IdentityStore(activity, dir(instanceId), IdentityStore.aliasFor(instanceId)).reset()
+                deleteDatabase(instanceId)
+                File(dir(instanceId), "cordn-status.json").delete()
+            }
+            invoke.resolve(JSObject(statusJson(instanceId).toString()))
+        } catch (e: Exception) { invoke.reject(e.message ?: e.toString()) }
     }
 
     @Command fun publishRelayList(invoke: Invoke) { publishInternal(invoke, defaultId()) }
     @Command fun publishRelayListInstance(invoke: Invoke) { try { publishInternal(invoke, validId(invoke.parseArgs(InstanceArgs::class.java).instanceId)) } catch (e: Exception) { invoke.reject(e.message ?: e.toString()) } }
     private fun publishInternal(invoke: Invoke, instanceId: String) {
         try {
-            val privateKeyHex = IdentityStore(activity, dir(instanceId), IdentityStore.aliasFor(instanceId)).getOrCreate(null)
+            val privateKeyHex = CoordinationLocks.control(root(), instanceId) {
+                require(InstanceRegistry.find(root(), instanceId) != null) { "Unknown coordinator" }
+                IdentityStore(activity, dir(instanceId), IdentityStore.aliasFor(instanceId)).getOrCreate(null)
+            }
             val configFile = File(dir(instanceId), "cordn-config.json")
             val relayUrls = if (configFile.exists()) {
                 val config = JSONObject(configFile.readText())
@@ -239,7 +254,7 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
                 "save" -> RestartSchedule.save(activity, instanceId, enabled, times, payloadObj?.optBoolean("hourly", false) ?: false)
                 "savePolicy" -> {
                     require(payloadObj != null) { "Missing policy settings" }
-                    ReliabilitySettings.save(root(), instanceId, payloadObj.optString("recoveryMode", "balanced"), payloadObj.optBoolean("resumeAfterBoot", false))
+                    CoordinationLocks.control(root(), instanceId) { ReliabilitySettings.save(root(), instanceId, payloadObj.optString("recoveryMode", "balanced"), payloadObj.optBoolean("resumeAfterBoot", false)) }
                 }
                 "permission" -> if (android.os.Build.VERSION.SDK_INT >= 31 && !RestartSchedule.allowed(activity)) {
                     activity.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${activity.packageName}")))
@@ -249,6 +264,12 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
             }
             invoke.resolve(JSObject(RestartSchedule.response(activity, instanceId).toString()))
         } catch (e: Exception) { invoke.reject(e.message ?: e.toString()) }
+    }
+
+    private fun <T> withStoppedInstance(id: String, block: () -> T): T = CoordinationLocks.control(root(), id) {
+        require(!ReliabilitySettings.wanted(root(), id) && !isInstanceRunning(id)) { "Stop the coordinator and wait before changing data" }
+        val lease = CoordinationLocks.tryLease(root(), id) ?: throw IllegalStateException("Coordinator is still running or stopping")
+        lease.use { block() }
     }
 
     private fun deleteDatabase(instanceId: String) {

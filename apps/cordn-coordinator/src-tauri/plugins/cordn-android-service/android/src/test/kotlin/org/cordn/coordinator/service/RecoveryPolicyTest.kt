@@ -37,4 +37,9 @@ class RecoveryPolicyTest {
         assertEquals(0, policy.attemptCount())
         assertEquals(60_000L, policy.scheduleRetry(120_000))
     }
+    @Test fun jitterIsBounded() {
+        assertEquals(48_000L, RecoveryPolicy.jittered(60_000L, 80))
+        assertEquals(72_000L, RecoveryPolicy.jittered(60_000L, 120))
+    }
+
 }
