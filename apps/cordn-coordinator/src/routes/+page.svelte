@@ -618,7 +618,7 @@
                     <option value="aggressive">Aggressive</option>
                 </select>
             </label>
-            <p class="schedule-description">Conservative recovers from a confirmed failure or sustained stall. Balanced also restarts after prolonged relay loss and failed repair. Aggressive supports an independently enabled preventive schedule below. A restart interrupts active connections.</p>
+            <p class="schedule-description">Conservative recovers from a confirmed failure or sustained stall. Balanced also restarts after prolonged relay loss and failed repair. Aggressive responds sooner to the same signs and may interrupt connections more often. Preventive schedules below are independently opt-in for any mode. A restart interrupts active connections.</p>
             <label class="toggle"><input type="checkbox" bind:checked={resumeAfterBoot} onchange={() => (policySaved = false)} disabled={policyBusy} />Resume this coordinator after reboot</label>
             <p class="schedule-description">Only coordinators left running are resumed, after unlock when Android allows. Force-stop and manual Stop are respected. Health checks are local; delivery is not verified.</p>
             <button type="button" class="action start" onclick={savePolicy} disabled={policyBusy || !selectedId}>{policyBusy ? 'Saving…' : 'Save recovery settings'}</button>
