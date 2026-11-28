@@ -3,7 +3,7 @@ from pathlib import Path
 
 repo = os.environ['GITHUB_REPOSITORY']
 api = 'https://api.github.com/repos/' + repo
-tag = os.environ['GITHUB_REF_NAME']
+tag = os.environ.get('ANDROID_RELEASE_TAG') or os.environ['GITHUB_REF_NAME']
 headers = {
     'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
     'Accept': 'application/vnd.github+json',

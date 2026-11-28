@@ -38,5 +38,18 @@ jobs:
       - name: Publish verified APKs and checksums
         env:
           GH_TOKEN: ${{ github.token }}
-          GITHUB_REF_NAME: android-v0.5.17
-        run: python scripts/publish-android-release.py
+          ANDROID_RELEASE_TAG: android-v0.5.17
+        run: |
+          set -o pipefail
+          python scripts/publish-android-release.py 2>&1 | tee "$RUNNER_TEMP/release-recovery.log"
+      - name: Report publication errors
+        if: failure()
+        run: |
+          if [ -f "$RUNNER_TEMP/release-recovery.log" ]; then
+            python - <<'PY'
+          import os
+          from pathlib import Path
+          text = Path(os.environ['RUNNER_TEMP'], 'release-recovery.log').read_text(errors='replace')
+          print('::error::' + text[-10000:].replace('%', '%25').replace('\n', '%0A').replace('\r', '%0D'))
+          PY
+          fi
