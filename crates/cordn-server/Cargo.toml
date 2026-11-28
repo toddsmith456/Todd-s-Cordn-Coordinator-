@@ -46,6 +46,9 @@ nostr = { version = "0.44", optional = true, default-features = false }
 nostr-sdk = { version = "0.44", features = ["nip59"], optional = true }
 
 [dev-dependencies]
+contextvm-sdk = { path = "../../vendor/contextvm-sdk", features = ["test-utils"] }
+rmcp = { version = "1.8", features = ["client"] }
+futures = "0.3"
 tokio = { version = "1", features = ["test-util", "macros", "rt", "time", "sync"] }
 hex = "0.4"
 

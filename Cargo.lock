@@ -320,6 +320,7 @@ dependencies = [
  "base64",
  "contextvm-sdk",
  "cordn-core",
+ "futures",
  "hex",
  "nostr",
  "nostr-sdk",
