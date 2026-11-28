@@ -35,6 +35,7 @@ internal class CordnService : Service() {
         var noRelaySince: Long = 0,
         var stalledSince: Long = 0,
         var repairAt: Long = 0,
+        var repairAttempts: Int = 0,
         var nextAutomaticRestart: Long = 0,
         var automaticAttempts: Int = 0,
         var healthySince: Long = 0,
@@ -226,7 +227,7 @@ internal class CordnService : Service() {
             maybeStopService(); return
         }
         worker.generation++
-        worker.noRelaySince = 0; worker.stalledSince = 0; worker.repairAt = 0
+        worker.noRelaySince = 0; worker.stalledSince = 0; worker.repairAt = 0; worker.repairAttempts = 0
         worker.healthySince = 0; worker.healthVersion = 0; worker.lastSnapshotProgress = android.os.SystemClock.uptimeMillis()
         worker.notificationText = "Starting coordinator…"
         try {
@@ -332,7 +333,7 @@ internal class CordnService : Service() {
             writeStatus(worker.instanceId, "stopping"); native.stopCoordinator(worker.instanceId); return
         }
         if (slept) {
-            worker.noRelaySince = 0; worker.stalledSince = 0; worker.repairAt = 0
+            worker.noRelaySince = 0; worker.stalledSince = 0; worker.repairAt = 0; worker.repairAttempts = 0
             worker.lastSnapshotProgress = now; worker.healthySince = 0; return
         }
         val dir = InstanceRegistry.instanceDir(noBackupFilesDir, worker.instanceId)
@@ -346,10 +347,10 @@ internal class CordnService : Service() {
         val noRelays = networkValidated && (health?.optInt("totalRelays", 0) ?: 0) > 0 && (health?.optInt("connectedRelays", 0) ?: 0) == 0
         if (noRelays && !noProgress) {
             if (worker.noRelaySince == 0L) worker.noRelaySince = now
-            if (RecoveryDecisions.repairDue(now, worker.noRelaySince, worker.repairAt)) {
-                native.networkChanged(worker.instanceId); RecoveryJournal.record(dir, "network-repair"); worker.repairAt = now
+            if (RecoveryDecisions.repairDue(now, worker.noRelaySince, worker.repairAt, worker.repairAttempts)) {
+                native.networkChanged(worker.instanceId); RecoveryJournal.record(dir, "network-repair"); worker.repairAt = now; worker.repairAttempts++
             }
-        } else { worker.noRelaySince = 0; worker.repairAt = 0 }
+        } else { worker.noRelaySince = 0; worker.repairAt = 0; worker.repairAttempts = 0 }
         if (!stalled && networkValidated && (health?.optInt("connectedRelays", 0) ?: 0) > 0) {
             if (worker.healthySince == 0L) worker.healthySince = now
             if (now - worker.healthySince >= HEALTHY_RESET_MS) { worker.automaticAttempts = 0; worker.nextAutomaticRestart = 0; worker.recoveryPolicy.reset() }
@@ -360,7 +361,7 @@ internal class CordnService : Service() {
             noRelays -> "Waiting for relay connection"
             else -> "Coordinator running — delivery unverified"
         }
-        if (RecoveryDecisions.restartDue(mode, now, worker.stalledSince, worker.repairAt, worker.nextAutomaticRestart)) {
+        if (RecoveryDecisions.restartDue(mode, now, worker.stalledSince, worker.repairAt, worker.repairAttempts, worker.nextAutomaticRestart)) {
             worker.automaticAttempts = (worker.automaticAttempts + 1).coerceAtMost(7)
             val base = RecoveryPolicy.delayForAttempt(worker.automaticAttempts).coerceAtLeast(600_000L)
             worker.nextAutomaticRestart = now + RecoveryPolicy.jittered(base, kotlin.random.Random.nextInt(80, 121))

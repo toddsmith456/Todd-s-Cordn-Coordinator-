@@ -292,6 +292,12 @@
 		}
 	}
 
+    async function clearRecoveryLogs() {
+        if (!selectedId) return;
+        try { await restartScheduleInstance(selectedId, 'clearLogs'); await refreshDiagnostics(); }
+        catch (cause) { diagnosticsError = message(cause); }
+    }
+
 	function toggleDiagnostics(event: Event) {
 		diagnosticsOpen = (event.currentTarget as HTMLDetailsElement).open;
 		if (diagnosticsOpen) void refreshDiagnostics();
@@ -549,6 +555,9 @@
 				{busy ? 'Starting…' : 'Start coordinator'}
 			</button>
 		{/if}
+        {#if isAndroid && status.state === 'error'}
+            <button class="action stop" type="button" onclick={stopCoordinator} disabled={busy}>Stop recovery</button>
+        {/if}
 
         {#if status.state === 'running' && status.health}
             <p class="status-copy">Relays: {status.health.connectedRelays}/{status.health.totalRelays} · Rejected subscriptions: {status.health.rejectedSubscriptions} · Retry attempts: {status.health.subscriptionRepairs}</p>
@@ -726,7 +735,8 @@
 					<div><span>Messages</span><strong>{count(diagnostics.groupMessages)}</strong></div>
 				</div>
 				<div class="log-heading">
-					<span>Service log</span>
+					<span>{isAndroid ? 'Local recovery events' : 'Service log'}</span>
+                    {#if isAndroid}<button class="small-btn muted" type="button" onclick={clearRecoveryLogs}>Clear</button>{/if}
 					<span class:live={status.state === 'running'} class="live-label">
 						{status.state === 'running' ? 'Live' : 'Idle'}
 					</span>

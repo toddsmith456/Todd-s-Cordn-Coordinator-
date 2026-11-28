@@ -257,6 +257,7 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
             }
             when (op) {
                 "save" -> RestartSchedule.save(activity, instanceId, enabled, times, payloadObj?.optBoolean("hourly", false) ?: false)
+                "clearLogs" -> RecoveryJournal.clear(dir(instanceId))
                 "savePolicy" -> {
                     require(payloadObj != null) { "Missing policy settings" }
                     CoordinationLocks.control(root(), instanceId) { ReliabilitySettings.save(root(), instanceId, payloadObj.optString("recoveryMode", "balanced"), payloadObj.optBoolean("resumeAfterBoot", false)) }

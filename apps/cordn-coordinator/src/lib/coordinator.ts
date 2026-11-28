@@ -87,7 +87,7 @@ export function resetIdentityInstance(instanceId: string): Promise<ServiceStatus
 export function publishRelayListInstance(instanceId: string): Promise<PublishRelayListResult> {
 	return invoke(`${plugin}|publish_relay_list_instance`, { payload: { instanceId } });
 }
-export function restartScheduleInstance(instanceId: string, operation: 'get' | 'save' | 'permission' = 'get', enabled = false, times = ['03:00'], hourly = false): Promise<RestartSchedule> {
+export function restartScheduleInstance(instanceId: string, operation: 'get' | 'save' | 'permission' | 'clearLogs' = 'get', enabled = false, times = ['03:00'], hourly = false): Promise<RestartSchedule> {
 	return invoke(`${plugin}|restart_schedule_instance`, { instanceId, payload: { operation, enabled, times, hourly } });
 }
 export function saveReliability(instanceId: string, recoveryMode: RecoveryMode, resumeAfterBoot: boolean): Promise<RestartSchedule> {

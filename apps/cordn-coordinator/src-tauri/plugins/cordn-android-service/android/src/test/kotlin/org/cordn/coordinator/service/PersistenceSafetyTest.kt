@@ -70,6 +70,10 @@ class PersistenceSafetyTest {
         assertTrue(file.length() < 64 * 1024)
         try { RecoveryJournal.record(dir, "private secret"); fail("arbitrary text must be rejected") }
         catch (_: IllegalArgumentException) { assertFalse(file.readText().contains("private secret")) }
+        RecoveryJournal.clear(dir)
+        assertFalse(file.exists())
+        RecoveryJournal.record(dir, "stop")
+        assertEquals(1, file.readLines().size)
     }
     @Test fun missingRegistryWithExistingInstanceDataFailsClosed() {
         File(InstanceRegistry.instanceDir(root, "default"), "cordn.sqlite").writeText("existing data")

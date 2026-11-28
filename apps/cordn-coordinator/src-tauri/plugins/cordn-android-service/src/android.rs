@@ -197,9 +197,14 @@ fn run_coordinator(
     if (1..=2).contains(&runtime_workers) { builder.worker_threads(runtime_workers as usize); }
     let tokio_runtime = builder.build().map_err(|_| native_failure("fatal", "Could not create coordinator runtime"))?;
     let result = tokio_runtime.block_on(async {
-        let server = runtime::start(server_config)
-            .await
-            .map_err(|_| native_failure("fatal", "Coordinator could not start; check identity, configuration, and storage"))?;
+        // Stop may have arrived while configuration or identity was loading. The
+        // same cancellation receiver remains in use for startup and normal run.
+        let mut stop_rx = stop_rx;
+        let server = tokio::select! {
+            _ = &mut stop_rx => return Ok(()),
+            result = runtime::start(server_config) => result
+                .map_err(|_| native_failure("fatal", "Coordinator could not start; check identity, configuration, and storage"))?,
+        };
         let identity = server.identity().clone();
         let health = server.health();
         let health_path = data_dir.join("cordn-health.json");

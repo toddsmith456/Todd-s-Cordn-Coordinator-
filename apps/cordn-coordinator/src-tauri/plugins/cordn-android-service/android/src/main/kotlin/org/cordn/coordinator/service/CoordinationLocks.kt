@@ -12,14 +12,16 @@ internal object CoordinationLocks {
     private fun file(root: File, id: String, kind: String): File {
         require(id.matches(Regex("[A-Za-z0-9_-]{1,64}"))) { "Invalid coordinator ID" }
         val dir = File(root, ".coordinator-locks")
-        check(dir.isDirectory || dir.mkdirs()) { "Could not create lock directory" }
+        check(dir.isDirectory || dir.mkdirs() || dir.isDirectory) { "Could not create lock directory" }
         return File(dir, "$id.$kind.lock")
     }
-    fun <T> control(root: File, id: String, block: () -> T): T {
-        val path = file(root, id, "control")
+    private fun <T> withLock(root: File, id: String, kind: String, block: () -> T): T {
+        val path = file(root, id, kind)
         val mutex = local.getOrPut(path.absolutePath) { Any() }
         return synchronized(mutex) { RandomAccessFile(path, "rw").use { f -> f.channel.lock().use { block() } } }
     }
+    fun <T> control(root: File, id: String, block: () -> T): T = withLock(root, id, "control", block)
+    fun <T> journal(root: File, id: String, block: () -> T): T = withLock(root, id, "journal", block)
     // Do not open and close a second descriptor for an already-held POSIX lock:
     // closing another descriptor for the same inode may release process locks.
     private val leases = mutableSetOf<String>()
