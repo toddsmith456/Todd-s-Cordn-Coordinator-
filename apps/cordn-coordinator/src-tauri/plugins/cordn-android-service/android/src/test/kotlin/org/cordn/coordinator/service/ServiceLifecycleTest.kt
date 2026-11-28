@@ -44,8 +44,24 @@ internal class FakeNative : NativeCoordinator {
     }
 }
 
+internal class MultiNative : NativeCoordinator {
+    val started = CountDownLatch(2)
+    val stops = java.util.concurrent.ConcurrentHashMap<String, CountDownLatch>()
+    val exits = java.util.concurrent.ConcurrentHashMap<String, CountDownLatch>()
+    override fun prepareStart(instanceId: String) {
+        stops.computeIfAbsent(instanceId) { CountDownLatch(1) }
+        exits.computeIfAbsent(instanceId) { CountDownLatch(1) }
+    }
+    override fun networkChanged(instanceId: String) = Unit
+    override fun stopCoordinator(instanceId: String) { stops[instanceId]?.countDown() }
+    override fun runCoordinator(instanceId: String, configJson: String, privateKeyHex: String, dataDir: String, runtimeWorkers: Int): String? {
+        started.countDown(); stops.getValue(instanceId).await(10, TimeUnit.SECONDS)
+        exits.getValue(instanceId).countDown(); return null
+    }
+}
+
 internal class TestCoordinatorService : CordnService() {
-    companion object { lateinit var fake: FakeNative; var failStop = false; var failLoad = false }
+    companion object { lateinit var fake: NativeCoordinator; var failStop = false; var failLoad = false }
     override fun persistStop(instanceId: String) {
         if (failStop) throw java.io.IOException("injected failure")
         super.persistStop(instanceId)
@@ -156,6 +172,28 @@ class ServiceLifecycleTest {
             .putExtra(CordnService.EXTRA_INSTANCE_ID, "default").putExtra(CordnService.EXTRA_STOP_COMMITTED, true), 0, 2)
         assertEquals(1, fake.starts.get()); assertTrue(ReliabilitySettings.wanted(root, "default"))
         assertEquals(1L, fake.stopped.count)
+    }
+    @Test fun stoppingOneInstanceLeavesTheOtherWorkerActive() {
+        val other = InstanceRegistry.add(root, "Other").getString("id")
+        val multi = MultiNative(); TestCoordinatorService.fake = multi
+        try {
+            for (id in listOf("default", other)) {
+                CoordinationLocks.control(root, id) { ReliabilitySettings.setWanted(root, id, true) }
+                service.onStartCommand(Intent(service, TestCoordinatorService::class.java)
+                    .putExtra(CordnService.EXTRA_INSTANCE_ID, id), 0, 1)
+            }
+            assertTrue(multi.started.await(5, TimeUnit.SECONDS))
+            stop(); assertTrue(multi.exits.getValue("default").await(5, TimeUnit.SECONDS))
+            waitUntil { workerReleased() }
+            assertEquals(1L, multi.stops.getValue(other).count)
+            assertTrue(ReliabilitySettings.wanted(root, other))
+            assertNull(CoordinationLocks.tryLease(root, other))
+            CoordinationLocks.control(root, other) { ReliabilitySettings.setWanted(root, other, false) }
+            service.onStartCommand(Intent(service, TestCoordinatorService::class.java).setAction(CordnService.ACTION_STOP)
+                .putExtra(CordnService.EXTRA_INSTANCE_ID, other).putExtra(CordnService.EXTRA_STOP_COMMITTED, true), 0, 3)
+            assertTrue(multi.exits.getValue(other).await(5, TimeUnit.SECONDS))
+            waitUntil { val lease = CoordinationLocks.tryLease(root, other); if (lease == null) false else { lease.close(); true } }
+        } finally { multi.stops.values.forEach { it.countDown() } }
     }
     @Test fun newerStartWhileStoppingWaitsForOldWorkerLease() {
         fake.releaseExit = CountDownLatch(1)
