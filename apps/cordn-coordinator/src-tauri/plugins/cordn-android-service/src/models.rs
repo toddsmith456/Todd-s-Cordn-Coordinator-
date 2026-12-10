@@ -126,6 +126,8 @@ pub struct ServiceStatus {
     pub recovery_attempt: Option<u64>,
     #[serde(default)]
     pub next_retry_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<bool>,
     pub battery_exempt: bool,
 }
 
@@ -139,6 +141,7 @@ impl Default for ServiceStatus {
             last_error: None,
             recovery_attempt: None,
             next_retry_at: None,
+            wanted: None,
             battery_exempt: false,
         }
     }

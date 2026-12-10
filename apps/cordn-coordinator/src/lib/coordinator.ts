@@ -29,6 +29,7 @@ export type ServiceStatus = {
 	lastError?: string;
 	recoveryAttempt?: number;
 	nextRetryAt?: number;
+	wanted?: boolean;
 	batteryExempt: boolean;
 };
 

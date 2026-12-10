@@ -1,10 +1,12 @@
-## Todd's Coordinator 0.5.17 for Android
+## Todd's Coordinator 0.5.18 for Android
 
-- The Coordinators panel is collapsed by default; tap it to switch, add, rename or remove coordinators. Its header shows the selected coordinator and count.
-- Choose Conservative, Balanced or Aggressive automatic recovery. Balanced is the default; Aggressive escalates sooner on the same local fault evidence. Health checks are local and passive; a healthy status cannot verify end-to-end delivery.
-- Optional scheduled restarts include hourly, once daily and twice daily. Reboot resume is separately opt-in.
-- Fixed a transport startup race that could miss messages delivered immediately after subscribing.
-- Low-memory devices use a smaller executor pool, and local recovery diagnostics are bounded and avoid message contents and identifiers.
+- Fixed: removing an extra coordinator could remain blocked with "Stop the coordinator and wait before changing data" even after the coordinator had stopped. Running-state detection now checks the coordinator worker directly, so Stop, Delete and data actions unlock reliably.
+
+- Fixed: the recovery-mode choice and the restart schedule could fail to save or silently revert to their previous values. Both now persist correctly and are saved independently for each coordinator.
+
+- Stop stays available whenever a coordinator is still marked to run — including when automatic recovery is retrying after a failure — and Delete stays disabled until the coordinator has fully stopped.
+
+- The Coordinators panel is collapsed by default; tap it to switch, add, rename or remove coordinators. Choose Conservative, Balanced or Aggressive automatic recovery; scheduled restarts are separately opt-in, and reboot resume is its own opt-in.
 
 ### Important limitations
 

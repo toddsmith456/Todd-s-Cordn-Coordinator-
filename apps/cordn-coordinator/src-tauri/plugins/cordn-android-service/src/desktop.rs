@@ -1053,6 +1053,7 @@ fn build_status(data_dir: &Path, worker: &WorkerState) -> ServiceStatus {
         last_error: worker.last_error.clone(),
         recovery_attempt: None,
         next_retry_at: None,
+        wanted: None,
         battery_exempt: true,
     }
 }

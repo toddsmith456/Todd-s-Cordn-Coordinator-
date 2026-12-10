@@ -514,7 +514,7 @@
 							<button type="button" class="small-btn muted" onclick={() => (renamingId = '')}>Cancel</button>
 						{:else}
 							<button type="button" class="small-btn muted" onclick={() => startRename(inst.instance.id, inst.instance.name)}>Rename</button>
-							<button type="button" class="small-btn danger-text" onclick={() => removeInstance(inst.instance.id)} disabled={instances.length <= 1 || ['starting','running','stopping'].includes(inst.status.state)}>Delete</button>
+							<button type="button" class="small-btn danger-text" onclick={() => removeInstance(inst.instance.id)} disabled={instances.length <= 1 || ['starting','running','stopping'].includes(inst.status.state) || inst.status.wanted === true}>Delete</button>
 						{/if}
 					</div>
 				</div>
@@ -541,23 +541,24 @@
 			</div>
 		</div>
 
-		{#if active}
+		{#if active || status.wanted}
 			<button
 				class="action stop"
 				type="button"
 				onclick={stopCoordinator}
 				disabled={busy || status.state === 'stopping'}
 			>
-				{status.state === 'stopping' ? 'Stopping…' : 'Stop coordinator'}
+				{status.state === 'stopping'
+					? 'Stopping…'
+					: status.state === 'error'
+						? 'Stop recovery'
+						: 'Stop coordinator'}
 			</button>
 		{:else}
 			<button class="action start" type="submit" form="configuration" disabled={busy}>
 				{busy ? 'Starting…' : 'Start coordinator'}
 			</button>
 		{/if}
-        {#if isAndroid && status.state === 'error'}
-            <button class="action stop" type="button" onclick={stopCoordinator} disabled={busy}>Stop recovery</button>
-        {/if}
 
         {#if status.state === 'running' && status.health}
             <p class="status-copy">Relays: {status.health.connectedRelays}/{status.health.totalRelays} · Rejected subscriptions: {status.health.rejectedSubscriptions} · Retry attempts: {status.health.subscriptionRepairs}</p>

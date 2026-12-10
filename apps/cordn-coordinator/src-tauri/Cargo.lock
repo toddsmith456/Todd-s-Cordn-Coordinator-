@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "cordn-coordinator-app"
-version = "0.5.17"
+version = "0.5.18"
 dependencies = [
  "tauri",
  "tauri-build",

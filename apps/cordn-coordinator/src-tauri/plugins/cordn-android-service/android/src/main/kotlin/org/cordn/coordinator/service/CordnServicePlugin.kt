@@ -2,7 +2,6 @@ package org.cordn.coordinator.service
 
 import android.Manifest
 import android.app.Activity
-import android.app.ActivityManager
 import android.content.Intent
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
@@ -235,11 +234,13 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
     @Command fun restartSchedule(invoke: Invoke) { restartInternal(invoke, defaultId(), null) }
     @Command fun restartScheduleInstance(invoke: Invoke) {
         try {
-            val args = invoke.parseArgs(InstanceScheduleArgs::class.java)
-            restartInternal(invoke, validId(args.instanceId), args.payload)
+            // Nested JSObject fields deserialize to {} through the plugin's Jackson mapper.
+            // Read raw arguments so schedule and policy payloads are not silently dropped.
+            val raw = invoke.getArgs()
+            restartInternal(invoke, validId(raw.optString("instanceId")), raw.optJSONObject("payload"))
         } catch (e: Exception) { invoke.reject(e.message ?: e.toString()) }
     }
-    private fun restartInternal(invoke: Invoke, instanceId: String, payloadObj: JSObject?) {
+    private fun restartInternal(invoke: Invoke, instanceId: String, payloadObj: JSONObject?) {
         try {
             val op: String
             val enabled: Boolean
@@ -294,21 +295,17 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
         val health = CoordinatorHealth.read(dir(instanceId))
         response.put("healthLabel", CoordinatorHealth.label(state, health, stored))
         if (state == "running" && health != null) response.put("health", health)
+        response.put("wanted", ReliabilitySettings.wanted(root(), instanceId))
         response.put("batteryExempt", batteryExempt())
         return response
     }
 
-    @Suppress("DEPRECATION")
-    private fun serviceRunning(): Boolean =
-        (activity.getSystemService(Activity.ACTIVITY_SERVICE) as ActivityManager)
-            .getRunningServices(Int.MAX_VALUE)
-            .any { it.service.className == CordnService::class.java.name }
-
+    // The worker holds this lease for its lifetime; a free lock means no live worker.
+    // Android's getRunningServices cannot see the :coordinator process on newer versions.
     private fun isInstanceRunning(instanceId: String): Boolean {
-        if (!serviceRunning()) return false
-        val file = File(dir(instanceId), "cordn-status.json")
-        val state = if (file.exists()) runCatching { JSONObject(file.readText()).optString("state") }.getOrDefault("stopped") else "stopped"
-        return state in setOf("starting", "running", "stopping")
+        val lease = CoordinationLocks.tryLease(root(), instanceId) ?: return true
+        lease.close()
+        return false
     }
 
     private fun batteryExempt(): Boolean =
