@@ -61,7 +61,9 @@ pub trait MessageSink: Send + Sync {
     fn is_active(&self) -> bool;
     /// Default for external/test sinks without a close signal; production writer overrides this.
     async fn closed(&self) {
-        while self.is_active() { tokio::time::sleep(SINK_ACTIVE_POLL).await; }
+        while self.is_active() {
+            tokio::time::sleep(SINK_ACTIVE_POLL).await;
+        }
     }
     async fn close(&self);
 }
