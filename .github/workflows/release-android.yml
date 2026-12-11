@@ -102,6 +102,8 @@ jobs:
           echo "CORDN_ANDROID_VERSION_CODE=$version_code" >> "$GITHUB_ENV"
       - working-directory: apps/cordn-coordinator
         run: pnpm install --frozen-lockfile
+      - name: Verify app Cargo.lock is current
+        run: cargo metadata --locked --manifest-path apps/cordn-coordinator/src-tauri/Cargo.toml > /dev/null
       - name: Check frontend
         working-directory: apps/cordn-coordinator
         run: pnpm check

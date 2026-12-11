@@ -32,6 +32,8 @@ import org.json.JSONObject
 @TauriPlugin(permissions = [Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "postNotifications")])
 class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
     private fun root() = activity.noBackupFilesDir
+    private fun readObject(file: File): JSONObject? =
+        if (!file.isFile) null else runCatching { JSONObject(file.readText()) }.getOrNull()
     private fun ensure() = InstanceRegistry.ensure(root())
     private fun defaultId() = InstanceRegistry.defaultInstanceId(root())
     private fun dir(id: String) = InstanceRegistry.instanceDir(root(), id).also { it.mkdirs() }
@@ -53,7 +55,7 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
                 item.put("instance", o)
                 item.put("status", statusJson(id))
                 val cfgFile = File(dir(id), "cordn-config.json")
-                item.put("config", if (cfgFile.exists()) JSONObject(cfgFile.readText()) else JSONObject.NULL)
+                item.put("config", readObject(cfgFile) ?: JSONObject.NULL)
                 out.put(item)
             }
             val resp = JSObject()
@@ -115,6 +117,11 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
             privateKeyHex?.let { intent.putExtra(CordnService.EXTRA_PRIVATE_KEY, it) }
             CoordinationLocks.control(root(), instanceId) {
                 require(InstanceRegistry.find(root(), instanceId) != null) { "Unknown coordinator" }
+                // Importing a new identity into a populated instance would expose its old
+                // queues under the new key. Require an explicit data erase first.
+                require(privateKeyHex == null || !File(dir(instanceId), "cordn.sqlite").exists()) {
+                    "Erase coordinator data before importing an identity"
+                }
                 val wasWanted = ReliabilitySettings.wanted(root(), instanceId)
                 if (!wasWanted) {
                     val lease = CoordinationLocks.tryLease(root(), instanceId)
@@ -149,7 +156,7 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
     private fun configInternal(invoke: Invoke, instanceId: String) {
         val response = JSObject()
         val file = File(dir(instanceId), "cordn-config.json")
-        response.put("config", if (file.exists()) JSONObject(file.readText()) else JSONObject.NULL)
+        response.put("config", readObject(file) ?: JSONObject.NULL)
         invoke.resolve(response)
     }
 
@@ -162,8 +169,12 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
             val databaseFile = File(d, "cordn.sqlite")
             val statusFile = File(d, "cordn-status.json")
             response.put("logs", tail(File(d, "recovery-events.log")))
-            response.put("storageBytes", listOf(databaseFile, File("${databaseFile.path}-wal"), File("${databaseFile.path}-shm")).sumOf { it.length() })
-            val running = statusFile.exists() && JSONObject(statusFile.readText()).optString("state") == "running"
+            response.put(
+                "storageBytes",
+                listOf(databaseFile, File("${databaseFile.path}-wal"), File("${databaseFile.path}-shm"), File(d, "recovery-events.log"))
+                    .sumOf { it.length() },
+            )
+            val running = readObject(statusFile)?.optString("state") == "running"
             response.put("startedAt", if (running) CoordinatorHealth.read(d)?.optLong("startedAt") ?: JSONObject.NULL else JSONObject.NULL)
             val tables = mapOf("keyPackages" to "key_packages", "welcomes" to "welcomes", "joinRequests" to "join_requests", "groupMessages" to "group_messages")
             tables.keys.forEach { response.put(it, JSONObject.NULL) }
@@ -218,11 +229,10 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
                 IdentityStore(activity, dir(instanceId), IdentityStore.aliasFor(instanceId)).getOrCreate(null)
             }
             val configFile = File(dir(instanceId), "cordn-config.json")
-            val relayUrls = if (configFile.exists()) {
-                val config = JSONObject(configFile.readText())
-                val urls = config.optJSONArray("relayUrls")
-                if (urls != null) (0 until urls.length()).map { urls.getString(it) } else listOf("wss://relay.contextvm.org", "wss://relay.nostr.net")
-            } else listOf("wss://relay.contextvm.org", "wss://relay.nostr.net")
+            val config = readObject(configFile)
+            val urls = config?.optJSONArray("relayUrls")
+            val relayUrls = if (urls != null) (0 until urls.length()).map { urls.getString(it) }
+                else listOf("wss://relay.contextvm.org", "wss://relay.nostr.net")
             if (relayUrls.isEmpty()) return invoke.reject("No relay URLs configured")
             val response = JSObject()
             response.put("privateKeyHex", privateKeyHex)
@@ -286,9 +296,18 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun statusJson(instanceId: String, stateOverride: String? = null): JSONObject {
         val file = File(dir(instanceId), "cordn-status.json")
-        val stored = if (file.exists()) JSONObject(file.readText()) else JSONObject()
+        val parsedStatus = readObject(file)
+        val stored = parsedStatus ?: JSONObject()
         var state = stateOverride ?: stored.optString("state", "stopped")
-        if (stateOverride == null && state in setOf("starting", "running", "stopping") && !isInstanceRunning(instanceId)) state = "stopped"
+        if (stateOverride == null) {
+            val live = isInstanceRunning(instanceId)
+            if (state in setOf("starting", "running", "stopping") && !live) {
+                state = "stopped"
+            } else if (live && parsedStatus == null) {
+                // The worker lease may be established before its first status write.
+                state = "starting"
+            }
+        }
         val response = JSONObject().put("state", state)
         for (key in listOf("publicKey", "lastError")) if (stored.has(key) && !stored.isNull(key)) response.put(key, stored.get(key))
         for (key in listOf("recoveryAttempt", "nextRetryAt")) if (stored.has(key) && !stored.isNull(key)) response.put(key, stored.get(key))

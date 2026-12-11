@@ -63,6 +63,8 @@ jobs:
           targets: x86_64-linux-android
       - working-directory: apps/cordn-coordinator
         run: pnpm install --frozen-lockfile
+      - name: Verify app Cargo.lock is current
+        run: cargo metadata --locked --manifest-path apps/cordn-coordinator/src-tauri/Cargo.toml > /dev/null
       - working-directory: apps/cordn-coordinator
         run: pnpm check
       - working-directory: apps/cordn-coordinator
