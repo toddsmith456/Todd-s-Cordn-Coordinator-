@@ -830,8 +830,9 @@
 
 				<div class="row">
 					<label>
-						<span>Retention days</span>
+						<span>Welcome &amp; join-request retention (days)</span>
 						<input bind:value={maxAgeDays} type="number" min="0" max="3650" required />
+						<small>0 keeps these queues indefinitely. Group messages and key packages are not removed by this setting.</small>
 					</label>
 					<label class="toggle">
 						<input bind:checked={isAnnounced} type="checkbox" />

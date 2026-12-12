@@ -1,25 +1,32 @@
 name: Release
 
-# Desktop GUI-only lane: triggered by `v*` tags.
-# Builds:
-#   - cordn-coordinator (Desktop GUI): Linux .deb (amd64, arm64, i386/32-bit), .flatpak (x86_64, aarch64),
-#                   Alpine .apk (x86_64, aarch64), .rpm (x86_64, aarch64), .AppImage (x86_64),
-#                   Arch .pkg.tar.zst (x86_64, aarch64), macOS Universal (.dmg), and Windows (.exe NSIS + .msi).
-# Server builds/packages/docker are intentionally excluded from this release lane.
-# The Android app has its own lane: `android-v*` tags → release-android.yml.
+# Unified release lane: `v*` tags build desktop packages, the ARM64 server DEB, and both signed Android APKs.
+# Publishes the requested minimum matrix: GUI DEB/RPM for x86_64 + arm64,
+# ARM64 cordn-server DEB, and signed Android arm64 + armv7 APKs.
+# The legacy `android-v*` lane remains available for private Android beta artifacts.
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: Numeric release version to build without publishing (for example 0.5.19).
+        required: true
+        default: "0.5.19"
+        type: string
 
 permissions:
   contents: read
 
+env:
+  RELEASE_INPUT_VERSION: ${{ inputs.release_version }}
+
 jobs:
 
   # ============================================================================
-  # 2. DESKTOP GUI APP (cordn-coordinator — Linux deb/rpm/AppImage/Arch)
+  # 2. DESKTOP GUI APP (cordn-coordinator — Linux x86_64/arm64 DEB + RPM)
   # ============================================================================
   gui-linux:
     name: desktop linux (${{ matrix.arch_label }})
@@ -27,8 +34,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, arch_label: x86_64, nfpm_arch: amd64, bundles: "deb,rpm,appimage" }
-          - { os: ubuntu-24.04-arm, arch_label: arm64, nfpm_arch: arm64, bundles: "deb,rpm" }
+          - { os: ubuntu-24.04, arch_label: x86_64, bundles: "deb,rpm" }
+          - { os: ubuntu-24.04-arm, arch_label: arm64, bundles: "deb,rpm" }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +43,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
             libxdo-dev libssl-dev patchelf build-essential curl wget file rpm
       - uses: pnpm/action-setup@v4
         with:
@@ -55,34 +62,18 @@ jobs:
           NO_STRIP: "true"
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: pnpm exec tauri build --bundles ${{ matrix.bundles }}
-      - name: Stage bundles + build Arch Linux GUI package
+      - name: Stage requested GUI DEB and RPM packages
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          mkdir -p out-gui dist-gui
-
+          mkdir -p out-gui
           find apps/cordn-coordinator/src-tauri/target/release/bundle -type f \
-            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) \
-            -exec cp -v {} out-gui/ \;
-
-          # Normalize Tauri GUI package filenames with explicit `cordn-coordinator` prefix
+            \( -name '*.deb' -o -name '*.rpm' \) -exec cp -v {} out-gui/ \;
+          # Normalize Tauri names for the release asset validator.
           for f in out-gui/*; do
             base="$(basename "$f")"
-            clean="$(printf '%s' "$base" | sed -E 's/^Cordn[ _-]+Coordinator/cordn-coordinator/I; s/ /-/g')"
-            if [ "$base" != "$clean" ]; then
-              mv "out-gui/$base" "out-gui/$clean"
-            fi
+            clean="$(printf '%s' "$base" | sed -E 's/^(Todd.s|Cordn)[ _-]+Coordinator/cordn-coordinator/I; s/ /-/g')"
+            if [ "$base" != "$clean" ]; then mv "out-gui/$base" "out-gui/$clean"; fi
           done
-
-          # Also package Arch Linux GUI .pkg.tar.zst via nFPM
-          NFPM_TGZ_ARCH="x86_64"
-          if [ "$(uname -m)" = "aarch64" ]; then NFPM_TGZ_ARCH="arm64"; fi
-          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.47.0/nfpm_2.47.0_Linux_${NFPM_TGZ_ARCH}.tar.gz" -o /tmp/nfpm.tar.gz
-          tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
-          install -m 0755 apps/cordn-coordinator/src-tauri/target/release/cordn-coordinator dist-gui/cordn-coordinator
-          NFPM_ARCH="${{ matrix.nfpm_arch }}" NFPM_VERSION="$VERSION" \
-            /tmp/nfpm pkg --config packaging/nfpm-desktop-gui.yaml --packager archlinux --target out-gui/
-
           ls -lh out-gui/
       - uses: actions/upload-artifact@v4
         with:
@@ -90,12 +81,28 @@ jobs:
           path: out-gui/*
           if-no-files-found: error
 
-  # 32-bit x86 (i386/i686) Desktop GUI .deb/.rpm built cleanly in Debian Bookworm i386 container
-  gui-linux-i386:
-    name: desktop linux (i386 32-bit deb+rpm)
+  # Build both signed Android APK architectures as inputs to the same v* release.
+  android-sdk-regression:
+    name: Android SDK compatibility tests
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test relay and transport compatibility
+        working-directory: vendor/contextvm-sdk
+        run: cargo test --features test-utils
+
+  android-release:
+    name: Android release APK (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64, rust: aarch64-linux-android, abi: arm64 }
+          - { target: armv7, rust: armv7-linux-androideabi, abi: armv7 }
+    steps:
+      - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:
           version: 10.29.3
@@ -104,305 +111,183 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: apps/cordn-coordinator/pnpm-lock.yaml
-      - name: Build static frontend on host
-        working-directory: apps/cordn-coordinator
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install Android SDK components
         run: |
-          pnpm install --frozen-lockfile
-          pnpm build
-      - name: Compile 32-bit i686 Tauri GUI binary inside Debian Bookworm i386 container
+          set -o pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.3.13750724" 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust }}
+      - name: Configure Android signing key
+        env:
+          CORDN_SIGNING_BUNDLE: ${{ secrets.CORDNSIGNINGBUNDLE || secrets.CORDN_SIGNING_BUNDLE }}
+        shell: python
         run: |
-          # The i386 container runs on an x86_64 kernel: explicitly select the
-          # 32-bit Rust host, and allow the 32-bit socketcall syscall for apt.
-          docker run --rm --platform linux/386 --security-opt seccomp=unconfined \
-            -v "$PWD:/work" -w /work \
-            debian:bookworm bash -euxc '
-              apt-get update
-              apt-get install -y --no-install-recommends \
-                ca-certificates curl git pkg-config build-essential \
-                libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libssl-dev
-              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --default-host i686-unknown-linux-gnu --profile minimal
-              export PATH="/root/.cargo/bin:$PATH"
-              cargo build --release --locked --manifest-path apps/cordn-coordinator/src-tauri/Cargo.toml --features tauri/custom-protocol
-              mkdir -p dist-gui
-              cp apps/cordn-coordinator/src-tauri/target/release/cordn-coordinator dist-gui/cordn-coordinator
-              strip dist-gui/cordn-coordinator || true
-            '
-          sudo chown -R "$(id -u):$(id -g)" dist-gui apps/cordn-coordinator/src-tauri/target
-      - name: Package 32-bit i386 Desktop GUI .deb and .rpm via nFPM
+          import base64, json, os
+          from pathlib import Path
+          raw = os.environ.get("CORDN_SIGNING_BUNDLE", "")
+          if not raw:
+              print("::error::Missing Actions signing bundle secret.")
+              raise SystemExit(1)
+          try:
+              bundle = json.loads(raw)
+          except json.JSONDecodeError:
+              print("::error::Signing bundle secret is not valid JSON.")
+              raise SystemExit(1)
+          required = {"keystore_base64", "store_password", "key_alias", "key_password"}
+          if not isinstance(bundle, dict) or not required.issubset(bundle):
+              print("::error::Signing bundle secret is missing required fields.")
+              raise SystemExit(1)
+          path = Path(os.environ["RUNNER_TEMP"]) / "todd-cordn-release.p12"
+          path.write_bytes(base64.b64decode(bundle["keystore_base64"], validate=True))
+          path.chmod(0o600)
+          values = {
+              "CORDN_KEYSTORE_PATH": str(path),
+              "CORDN_KEYSTORE_PASSWORD": bundle["store_password"],
+              "CORDN_KEY_ALIAS": bundle["key_alias"],
+              "CORDN_KEY_PASSWORD": bundle["key_password"],
+          }
+          with open(os.environ["GITHUB_ENV"], "a") as out:
+              for name, value in values.items():
+                  if not value or "\n" in value or "\r" in value:
+                      raise SystemExit("Invalid signing bundle field: " + name)
+                  print("::add-mask::" + value)
+                  out.write(name + "=" + value + "\n")
+      - name: Configure Android version
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          mkdir -p out-gui-i386
-          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.47.0/nfpm_2.47.0_Linux_x86_64.tar.gz -o /tmp/nfpm.tar.gz
-          tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
-          for fmt in deb rpm; do
-            NFPM_ARCH="386" NFPM_VERSION="$VERSION" \
-              /tmp/nfpm pkg --config packaging/nfpm-desktop-gui.yaml --packager "$fmt" --target out-gui-i386/
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then version="$RELEASE_INPUT_VERSION"; else version="${GITHUB_REF_NAME#v}"; fi
+          core="${version%%-*}"
+          IFS=. read -r major minor patch <<< "$core"
+          version_code=$((major * 100000000 + minor * 1000000 + patch * 10000 + GITHUB_RUN_NUMBER % 10000))
+          echo "CORDN_ANDROID_VERSION_NAME=$version" >> "$GITHUB_ENV"
+          echo "CORDN_ANDROID_VERSION_CODE=$version_code" >> "$GITHUB_ENV"
+      - working-directory: apps/cordn-coordinator
+        run: pnpm install --frozen-lockfile
+      - name: Verify app Cargo.lock is current
+        run: cargo metadata --locked --manifest-path apps/cordn-coordinator/src-tauri/Cargo.toml > /dev/null
+      - name: Check frontend
+        working-directory: apps/cordn-coordinator
+        run: pnpm check
+      - name: Build signed APK
+        working-directory: apps/cordn-coordinator
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            : > "$RUNNER_TEMP/android-build.log"
+            set +e
+            pnpm exec tauri android build --apk --target ${{ matrix.target }} --ci 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -eq 0 ]; then exit 0; fi
+            if ! grep -Eq 'Received status code (429|502|503|504)' "$RUNNER_TEMP/android-build.log" || [ "$attempt" -eq 3 ]; then exit "$status"; fi
+            echo "Dependency repository throttled; retrying APK build (attempt $attempt)"
+            sleep $((attempt * 30))
           done
-          ls -lh out-gui-i386/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-gui-linux-i386
-          path: out-gui-i386/*
-          if-no-files-found: error
-
-  # ============================================================================
-  # 3. FLATPAK DESKTOP BUNDLES (x86_64 & aarch64)
-  # ============================================================================
-  gui-flatpak:
-    name: desktop flatpak (${{ matrix.flatpak_arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, flatpak_arch: x86_64 }
-          - { os: ubuntu-24.04-arm, flatpak_arch: aarch64 }
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/cordn-coordinator/pnpm-lock.yaml
-      - name: Build static frontend on host
+      - name: Test Android scheduler
+        working-directory: apps/cordn-coordinator/src-tauri/gen/android
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            set +e
+            ./gradlew :tauri-plugin-cordn-android-service:testDebugUnitTest --stacktrace 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -eq 0 ]; then exit 0; fi
+            if find ../../plugins/cordn-android-service/android/build/test-results/testDebugUnitTest -name 'TEST-*.xml' -print -quit 2>/dev/null | grep -q .; then exit "$status"; fi
+            if ! grep -Eq 'Received status code (429|502|503|504)' "$RUNNER_TEMP/android-build.log" || [ "$attempt" -eq 3 ]; then exit "$status"; fi
+            echo "Dependency repository throttled; retrying test setup (attempt $attempt)"
+            sleep $((attempt * 30))
+          done
+      - name: Verify and stage APK
         working-directory: apps/cordn-coordinator
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm build
-      - name: Install Flatpak & GNOME 48 SDK + Rust extension
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils ca-certificates
-          flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak --user install -y --noninteractive flathub \
-            org.gnome.Platform//48 \
-            org.gnome.Sdk//48 \
-            org.freedesktop.Sdk.Extension.rust-stable//24.08
-      - name: Build single-file .flatpak bundle
+        env:
+          ABI: ${{ matrix.abi }}
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          mkdir -p out-flatpak
-          flatpak-builder --user --force-clean --repo=flatpak-repo \
-            flatpak-build-dir packaging/flatpak/com.toddsmith456.cordn.coordinator.yml
-          flatpak build-bundle flatpak-repo \
-            "out-flatpak/cordn-coordinator_${VERSION}_${{ matrix.flatpak_arch }}.flatpak" \
-            com.toddsmith456.cordn.coordinator \
-            --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
-          ls -lh out-flatpak/
+          apk="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release.apk' ! -name '*unsigned*' -print -quit)"
+          test -n "$apk"
+          mkdir -p ../../release-android-out
+          output="../../release-android-out/cordn-coordinator-${CORDN_ANDROID_VERSION_NAME}-android-${ABI}.apk"
+          cp "$apk" "$output"
+          signer="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          details="$("$signer" verify --verbose --print-certs "$output")"
+          printf '%s\n' "$details"
+          aapt="$ANDROID_HOME/build-tools/36.0.0/aapt"
+          package="$("$aapt" dump badging "$output" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          test "$package" = "com.toddsmith456.cordn.coordinator"
+          version="$("$aapt" dump badging "$output" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p")"
+          test "$version" = "$CORDN_ANDROID_VERSION_NAME"
+          python ../../scripts/verify-android-abi.py "$output" "$ABI"
+          actual="$(printf '%s\n' "$details" | awk -F': ' '/Signer #1 certificate SHA-256 digest/{print $2}')"
+          expected="80f84f7d629664ebeca758e31b8a1e712c10d89f6efebec4dca2bb37ef0997d2"
+          test "$actual" = "$expected" || { echo "APK signer certificate mismatch" >&2; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
-          name: release-gui-flatpak-${{ matrix.flatpak_arch }}
-          path: out-flatpak/*
+          name: release-android-${{ matrix.abi }}
+          path: release-android-out/*.apk
           if-no-files-found: error
 
-  # ============================================================================
-  # 4. ALPINE LINUX DESKTOP GUI .apk (x86_64 & aarch64)
-  # ============================================================================
-  gui-alpine:
-    name: desktop alpine apk (${{ matrix.apk_arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, apk_arch: x86_64, nfpm_arch: amd64 }
-          - { os: ubuntu-24.04-arm, apk_arch: aarch64, nfpm_arch: arm64 }
-    runs-on: ${{ matrix.os }}
+  # Native ARM64 server package, using the repository's systemd nFPM manifest.
+  server-deb-arm64:
+    name: cordn-server Debian package (arm64)
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/cordn-coordinator/pnpm-lock.yaml
-      - name: Build static frontend on host
-        working-directory: apps/cordn-coordinator
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm build
-      - name: Build musl-dynamic Tauri GUI binary inside Alpine 3.21 container
-        run: |
-          docker run --rm \
-            -v "$PWD:/work" -w /work \
-            alpine:3.21 sh -euxc '
-              apk add --no-cache \
-                build-base pkgconf curl git ca-certificates \
-                webkit2gtk-4.1-dev gtk+3.0-dev librsvg-dev libayatana-appindicator-dev openssl-dev
-              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
-              export PATH="/root/.cargo/bin:$PATH"
-              export RUSTFLAGS="-C target-feature=-crt-static"
-              cargo build --release --locked --manifest-path apps/cordn-coordinator/src-tauri/Cargo.toml --features tauri/custom-protocol
-              mkdir -p dist-gui
-              cp apps/cordn-coordinator/src-tauri/target/release/cordn-coordinator dist-gui/cordn-coordinator
-              strip dist-gui/cordn-coordinator || true
-            '
-          sudo chown -R "$(id -u):$(id -g)" dist-gui apps/cordn-coordinator/src-tauri/target
-      - name: Package Alpine Linux GUI .apk via nFPM
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build cordn-server
+        run: cargo build --release --locked --features server -p cordn-server
+      - name: Package ARM64 DEB
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          mkdir -p out-gui-alpine
-          NFPM_TGZ_ARCH="x86_64"
-          if [ "$(uname -m)" = "aarch64" ]; then NFPM_TGZ_ARCH="arm64"; fi
-          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.47.0/nfpm_2.47.0_Linux_${NFPM_TGZ_ARCH}.tar.gz" -o /tmp/nfpm.tar.gz
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then VERSION="$RELEASE_INPUT_VERSION"; else VERSION="${GITHUB_REF_NAME#v}"; fi
+          mkdir -p dist-bin out-server
+          cp target/release/cordn-server dist-bin/cordn-server
+          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.47.0/nfpm_2.47.0_Linux_arm64.tar.gz -o /tmp/nfpm.tar.gz
           tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
-          NFPM_ARCH="${{ matrix.nfpm_arch }}" NFPM_VERSION="$VERSION" \
-            /tmp/nfpm pkg --config packaging/nfpm-desktop-gui.yaml --packager apk --target out-gui-alpine/
-          ls -lh out-gui-alpine/
+          NFPM_ARCH=arm64 NFPM_VERSION="$VERSION" /tmp/nfpm pkg --config packaging/nfpm-systemd.yaml --packager deb --target out-server/
+          ls -lh out-server
       - uses: actions/upload-artifact@v4
         with:
-          name: release-gui-alpine-${{ matrix.apk_arch }}
-          path: out-gui-alpine/*
+          name: release-server-arm64
+          path: out-server/*.deb
           if-no-files-found: error
 
   # ============================================================================
-  # 5. MACOS & WINDOWS DESKTOP GUI INSTALLERS
-  # ============================================================================
-  gui-macos:
-    name: desktop macos (universal dmg)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/cordn-coordinator/pnpm-lock.yaml
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - working-directory: apps/cordn-coordinator
-        run: pnpm install --frozen-lockfile
-      - name: Build Universal macOS DMG
-        working-directory: apps/cordn-coordinator
-        run: pnpm exec tauri build --target universal-apple-darwin --bundles dmg
-      - name: Stage macOS DMG
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          mkdir -p out-gui-macos
-          dmg="$(find apps/cordn-coordinator/src-tauri/target/universal-apple-darwin/release/bundle/dmg -name '*.dmg' -print -quit)"
-          cp "$dmg" "out-gui-macos/cordn-coordinator_${VERSION}_universal.dmg"
-          ls -lh out-gui-macos/
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-gui-macos-universal
-          path: out-gui-macos/*
-          if-no-files-found: error
-
-  gui-windows:
-    name: desktop windows (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, bundles: "nsis,msi", win_arm64: false }
-          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, bundles: "nsis", win_arm64: true }
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Ensure clang-cl for ring on Windows ARM64
-        if: matrix.win_arm64 == true
-        shell: pwsh
-        run: |
-          $clangCl = Get-Command clang-cl.exe -ErrorAction SilentlyContinue
-          if (-not $clangCl) {
-            $candidates = @(
-              "C:\Program Files\LLVM\bin\clang-cl.exe",
-              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\ARM64\bin\clang-cl.exe",
-              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin\clang-cl.exe",
-              "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\ARM64\bin\clang-cl.exe",
-              "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin\clang-cl.exe"
-            )
-            foreach ($p in $candidates) {
-              if (Test-Path $p) {
-                Add-Content -Path $env:GITHUB_PATH -Value (Split-Path -Parent $p)
-                $clangCl = $p
-                break
-              }
-            }
-          }
-          if (-not $clangCl) {
-            choco install llvm -y --no-progress
-            Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
-          }
-          Add-Content -Path $env:GITHUB_ENV -Value "CC_aarch64_pc_windows_msvc=clang-cl.exe"
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.29.3
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/cordn-coordinator/pnpm-lock.yaml
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - working-directory: apps/cordn-coordinator
-        run: pnpm install --frozen-lockfile
-      - name: Build Windows Desktop Installers
-        working-directory: apps/cordn-coordinator
-        run: pnpm exec tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
-      - name: Stage Windows Installers
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path out-gui-win | Out-Null
-          Get-ChildItem -Path "apps/cordn-coordinator/src-tauri/target/${{ matrix.target }}/release/bundle" -Recurse -Include *.exe,*.msi | ForEach-Object {
-            $cleanName = $_.Name -replace ' ', '-'
-            Copy-Item $_.FullName -Destination "out-gui-win/$cleanName"
-          }
-          Get-ChildItem out-gui-win
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-gui-win-${{ matrix.target }}
-          path: out-gui-win/*
-          if-no-files-found: error
-
-
-  # ============================================================================
-  # 6. PUBLISH GITHUB RELEASE (desktop GUI only)
+  # 4. PUBLISH THE VERIFIED CROSS-PLATFORM RELEASE MATRIX
   # ============================================================================
   release:
-    if: always() && needs.gui-linux.result == 'success' && needs.gui-linux-i386.result == 'success' && needs.gui-flatpak.result == 'success' && needs.gui-alpine.result == 'success' && needs.gui-macos.result == 'success'
+    if: always() && needs.gui-linux.result == 'success' && needs.android-sdk-regression.result == 'success' && needs.android-release.result == 'success' && needs.server-deb-arm64.result == 'success'
     needs:
       - gui-linux
-      - gui-linux-i386
-      - gui-flatpak
-      - gui-alpine
-      - gui-macos
-      - gui-windows
+      - android-sdk-regression
+      - android-release
+      - server-deb-arm64
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
           path: artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS
+      - name: Select exact requested release matrix and generate checksums
         run: |
-          cd artifacts
-          rm -f SHA256SUMS
-          ls -lh
-          count="$(ls -1 | wc -l)"
-          echo "Total release files before SHA256SUMS: $count"
-          test "$count" -ge 8 || { echo "Expected >= 8 desktop package artifacts, got $count" >&2; exit 1; }
-          sha256sum * > SHA256SUMS
-          cat SHA256SUMS
-      - name: Create or update release
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then RELEASE_VERSION="$RELEASE_INPUT_VERSION"; else RELEASE_VERSION="${GITHUB_REF_NAME#v}"; fi
+          RELEASE_VERSION="$RELEASE_VERSION" python scripts/prepare-unified-release.py
+          find release-files -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
+      - name: Create or update unified public release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: Todd's Coordinator ${{ github.ref_name }}
+          body_path: docs/android-release-notes.md
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
-            artifacts/*
+            release-files/*

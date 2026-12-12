@@ -87,6 +87,29 @@ internal class PluginCommandTest {
         workerLease!!.close()
         val delete = invokeJson("""{"instanceId":"$id"}""") { plugin.deleteInstance(it) }; assertNull(delete.rejected, delete.rejected)
     }
+    @Test fun identityImportIsRejectedWhenInstanceHasCoordinatorData() {
+        val id = createInstance("Has data")
+        val db = File(InstanceRegistry.instanceDir(root, id), "cordn.sqlite")
+        db.writeBytes(byteArrayOf(1, 2, 3))
+        val imported = invokeJson(
+            """{"instanceId":"$id","configJson":"{}","privateKeyHex":"${"ab".repeat(32)}"}"""
+        ) { plugin.startInstance(it) }
+        assertNotNull("identity import must not relabel existing queues", imported.rejected)
+        assertTrue(imported.rejected!!.contains("Erase coordinator data before importing"))
+    }
+
+    @Test fun malformedConfigAndStatusAreHandledWithoutLosingInstanceList() {
+        val id = createInstance("Corrupt files")
+        val instanceDir = InstanceRegistry.instanceDir(root, id)
+        File(instanceDir, "cordn-config.json").writeText("{")
+        File(instanceDir, "cordn-status.json").writeText("{")
+        val status = statusOf(id)
+        assertEquals("stopped", status.getString("state"))
+        val config = invokeJson("""{"instanceId":"$id"}""") { plugin.configInstance(it) }
+        assertNull(config.rejected, config.rejected)
+        assertTrue(config.resolved!!.isNull("config"))
+    }
+
     @Test fun staleStatusFileDoesNotBlockStopOrDelete() {
         val id = createInstance("Stale")
         File(InstanceRegistry.instanceDir(root, id), "cordn-status.json").writeText(JSONObject().put("state", "running").toString())

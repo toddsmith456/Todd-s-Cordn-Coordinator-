@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     ConfigResponse, CoordinatorConfig, CreateInstanceRequest, DeleteInstanceRequest,
-    EncodePubkeyRequest, InstanceEncodePubkeyRequest, InstanceInfo, InstanceRequest,
+    EncodePubkeyRequest, InstanceInfo, InstanceRequest,
     InstanceStartRequest, InstanceStatus, InstancesResponse, PubkeyDisplay,
     PublishRelayListResponse, RenameInstanceRequest, ServiceDiagnostics, ServiceStatus,
     StartRequest, DEFAULT_INSTANCE_ID, DEFAULT_INSTANCE_NAME, MAX_INSTANCES,
@@ -223,13 +223,12 @@ fn load_or_migrate_instances(data_dir: &Path) -> crate::Result<HashMap<String, I
             if src.exists() {
                 let dst = dir.join(name);
                 if !dst.exists() {
-                    let _ = fs::rename(&src, &dst).or_else(|_| fs::copy(&src, &dst).map(|_| ())).and_then(|_| {
+                    let _ = fs::rename(&src, &dst).or_else(|_| fs::copy(&src, &dst).map(|_| ())).map(|_| {
                         // If copied, remove source to avoid stale duplicate.
                         if src.exists() && src != dst {
                             // rename succeeded means src gone; copy case: try remove
                             let _ = fs::remove_file(&src);
                         }
-                        Ok(())
                     });
                 }
             }
@@ -267,26 +266,6 @@ fn hydrate_worker_state(data_dir: &Path, rt: &mut InstanceRuntime) {
 }
 
 impl<R: Runtime> CordnAndroidService<R> {
-    fn ensure_instance(&self, instance_id: &str) -> crate::Result<()> {
-        validate_instance_id(instance_id)?;
-        let guard = self.inner.instances.lock().unwrap();
-        if guard.contains_key(instance_id) {
-            Ok(())
-        } else {
-            Err(crate::Error::InvalidConfig(format!(
-                "unknown instance: {instance_id}"
-            )))
-        }
-    }
-
-    fn instance_info(&self, instance_id: &str) -> crate::Result<InstanceInfo> {
-        let guard = self.inner.instances.lock().unwrap();
-        guard
-            .get(instance_id)
-            .map(|rt| rt.info.clone())
-            .ok_or_else(|| crate::Error::InvalidConfig(format!("unknown instance: {instance_id}")))
-    }
-
     pub fn list_instances(&self) -> crate::Result<InstancesResponse> {
         let instances = {
             let guard = self.inner.instances.lock().unwrap();

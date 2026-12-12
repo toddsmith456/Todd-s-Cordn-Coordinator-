@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: [master, main, "beta/**"]
   pull_request:
 
 env:
@@ -63,6 +63,8 @@ jobs:
           targets: x86_64-linux-android
       - working-directory: apps/cordn-coordinator
         run: pnpm install --frozen-lockfile
+      - name: Verify app Cargo.lock is current
+        run: cargo metadata --locked --manifest-path apps/cordn-coordinator/src-tauri/Cargo.toml > /dev/null
       - working-directory: apps/cordn-coordinator
         run: pnpm check
       - working-directory: apps/cordn-coordinator
@@ -85,11 +87,31 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev pkg-config
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: |
+      - name: Clippy desktop GUI workspace
+        run: |
+          set -o pipefail
           mkdir -p apps/cordn-coordinator/build
           test -f apps/cordn-coordinator/build/index.html || printf '<!doctype html>\n' > apps/cordn-coordinator/build/index.html
-          cargo clippy --locked --manifest-path apps/cordn-coordinator/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path apps/cordn-coordinator/src-tauri/Cargo.toml --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/desktop-clippy.log"
+      - name: Surface desktop clippy diagnostics
+        if: failure()
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          log = Path(os.environ["RUNNER_TEMP"]) / "desktop-clippy.log"
+          if not log.exists():
+              raise SystemExit(0)
+          raw = log.read_text(errors="replace")
+          lines = raw.splitlines()
+          # Always expose the true tail: compiler and clippy summaries are there,
+          # but progress output can drown them out in the Actions log viewer.
+          tail = "\\n".join(lines[-45:])[-12000:]
+          safe = tail.replace("%", "%25").replace("\\r", "%0D").replace("\\n", "%0A")
+          print("::error title=Desktop clippy log tail::" + safe)
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          summary.write_text("## Desktop Clippy log tail\\n\\n```text\\n" + tail + "\\n```\\n")

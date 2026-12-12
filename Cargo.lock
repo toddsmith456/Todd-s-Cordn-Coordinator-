@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "cordn-core"
-version = "0.5.13"
+version = "0.6.3"
 dependencies = [
  "hex",
  "indexmap",
@@ -313,11 +313,12 @@ dependencies = [
 
 [[package]]
 name = "cordn-server"
-version = "0.5.13"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "async-trait",
  "base64",
+ "bech32",
  "contextvm-sdk",
  "cordn-core",
  "futures",
