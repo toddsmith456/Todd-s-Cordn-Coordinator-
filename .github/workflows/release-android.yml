@@ -111,7 +111,18 @@ jobs:
         working-directory: apps/cordn-coordinator
         run: |
           set -o pipefail
-          pnpm exec tauri android build --apk --target ${{ matrix.target }} --ci 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+          # Retry only transient Maven/Gradle repository throttling. Do not retry source/build failures.
+          for attempt in 1 2 3; do
+            : > "$RUNNER_TEMP/android-build.log"
+            set +e
+            pnpm exec tauri android build --apk --target ${{ matrix.target }} --ci 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -eq 0 ]; then exit 0; fi
+            if ! grep -Eq 'Received status code (429|502|503|504)' "$RUNNER_TEMP/android-build.log" || [ "$attempt" -eq 3 ]; then exit "$status"; fi
+            echo "Dependency repository throttled; retrying APK build (attempt $attempt)"
+            sleep $((attempt * 30))
+          done
       - name: Test Android scheduler
         working-directory: apps/cordn-coordinator/src-tauri/gen/android
         run: |
