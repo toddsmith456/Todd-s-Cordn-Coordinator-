@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     ConfigResponse, CoordinatorConfig, CreateInstanceRequest, DeleteInstanceRequest,
-    EncodePubkeyRequest, InstanceEncodePubkeyRequest, InstanceInfo, InstanceRequest,
+    EncodePubkeyRequest, InstanceInfo, InstanceRequest,
     InstanceStartRequest, InstanceStatus, InstancesResponse, PubkeyDisplay,
     PublishRelayListResponse, RenameInstanceRequest, ServiceDiagnostics, ServiceStatus,
     StartRequest, DEFAULT_INSTANCE_ID, DEFAULT_INSTANCE_NAME, MAX_INSTANCES,
