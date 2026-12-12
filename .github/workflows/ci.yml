@@ -106,14 +106,12 @@ jobs:
           log = Path(os.environ["RUNNER_TEMP"]) / "desktop-clippy.log"
           if not log.exists():
               raise SystemExit(0)
-          lines = log.read_text(errors="replace").splitlines()
-          matches = [i for i, line in enumerate(lines) if any(marker in line for marker in ("error:", "error[", "warning:", "pkg-config output", "The system library"))]
-          if not matches:
-              matches = list(range(max(0, len(lines) - 40), len(lines)))
-          seen = set()
-          for i in matches:
-              text = "\\n".join(lines[max(0, i-2):min(len(lines), i+7)])[:3000]
-              safe = text.replace("%", "%25").replace("\\r", "%0D").replace("\\n", "%0A")
-              if safe not in seen:
-                  seen.add(safe)
-                  print("::error title=Desktop clippy diagnostic::" + safe)
+          raw = log.read_text(errors="replace")
+          lines = raw.splitlines()
+          # Always expose the true tail: compiler and clippy summaries are there,
+          # but progress output can drown them out in the Actions log viewer.
+          tail = "\\n".join(lines[-45:])[-12000:]
+          safe = tail.replace("%", "%25").replace("\\r", "%0D").replace("\\n", "%0A")
+          print("::error title=Desktop clippy log tail::" + safe)
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          summary.write_text("## Desktop Clippy log tail\\n\\n```text\\n" + tail + "\\n```\\n")
