@@ -166,7 +166,9 @@ impl OpenStreamWriter {
     pub async fn closed(&self) {
         let mut receiver = self.inner.closed.subscribe();
         while !*receiver.borrow_and_update() {
-            if receiver.changed().await.is_err() { break; }
+            if receiver.changed().await.is_err() {
+                break;
+            }
         }
     }
 
@@ -444,24 +446,41 @@ mod tests {
         let waiter = writer.clone();
         let task = tokio::spawn(async move { waiter.closed().await });
         writer.dispose();
-        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(1), writer.closed()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), writer.closed())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn closed_waiters_wake_for_close_and_abort() {
         for abort in [false, true] {
             let writer = OpenStreamWriter::new(OpenStreamWriterOptions {
-                progress_token: "test".into(), content_type: None,
-                publish_frame: recording_publisher(frame_log()), on_close: None,
-                on_abort: None, idle_timeout: None, probe_timeout: Duration::from_secs(1),
+                progress_token: "test".into(),
+                content_type: None,
+                publish_frame: recording_publisher(frame_log()),
+                on_close: None,
+                on_abort: None,
+                idle_timeout: None,
+                probe_timeout: Duration::from_secs(1),
             });
             let waiter = writer.clone();
             let task = tokio::spawn(async move { waiter.closed().await });
-            if abort { writer.abort(None).await.unwrap(); }
-            else { writer.close().await.unwrap(); }
-            tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
-            tokio::time::timeout(Duration::from_secs(1), writer.closed()).await.unwrap();
+            if abort {
+                writer.abort(None).await.unwrap();
+            } else {
+                writer.close().await.unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), writer.closed())
+                .await
+                .unwrap();
         }
     }
 

@@ -1,12 +1,12 @@
 name: Release
 
-# Desktop GUI-only lane: triggered by `v*` tags.
+# Unified release lane: `v*` tags build desktop packages, the ARM64 server DEB, and both signed Android APKs.
 # Builds:
 #   - cordn-coordinator (Desktop GUI): Linux .deb (amd64, arm64, i386/32-bit), .flatpak (x86_64, aarch64),
 #                   Alpine .apk (x86_64, aarch64), .rpm (x86_64, aarch64), .AppImage (x86_64),
 #                   Arch .pkg.tar.zst (x86_64, aarch64), macOS Universal (.dmg), and Windows (.exe NSIS + .msi).
-# Server builds/packages/docker are intentionally excluded from this release lane.
-# The Android app has its own lane: `android-v*` tags → release-android.yml.
+# Public asset selection includes x86_64/arm64 GUI DEB+RPM, ARM64 cordn-server DEB, and arm64/armv7 APKs.
+# The legacy `android-v*` lane remains available for private Android beta artifacts.
 
 on:
   push:
@@ -68,7 +68,7 @@ jobs:
           # Normalize Tauri GUI package filenames with explicit `cordn-coordinator` prefix
           for f in out-gui/*; do
             base="$(basename "$f")"
-            clean="$(printf '%s' "$base" | sed -E 's/^Cordn[ _-]+Coordinator/cordn-coordinator/I; s/ /-/g')"
+            clean="$(printf '%s' "$base" | sed -E 's/^(Todd.s|Cordn)[ _-]+Coordinator/cordn-coordinator/I; s/ /-/g')"
             if [ "$base" != "$clean" ]; then
               mv "out-gui/$base" "out-gui/$clean"
             fi
@@ -368,11 +368,187 @@ jobs:
           if-no-files-found: error
 
 
+  # Build both signed Android APK architectures as inputs to the same v* release.
+  android-sdk-regression:
+    name: Android SDK compatibility tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test relay and transport compatibility
+        working-directory: vendor/contextvm-sdk
+        run: cargo test --features test-utils
+
+  android-release:
+    name: Android release APK (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64, rust: aarch64-linux-android, abi: arm64 }
+          - { target: armv7, rust: armv7-linux-androideabi, abi: armv7 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.29.3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/cordn-coordinator/pnpm-lock.yaml
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install Android SDK components
+        run: |
+          set -o pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.3.13750724" 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust }}
+      - name: Configure Android signing key
+        env:
+          CORDN_SIGNING_BUNDLE: ${{ secrets.CORDNSIGNINGBUNDLE || secrets.CORDN_SIGNING_BUNDLE }}
+        shell: python
+        run: |
+          import base64, json, os
+          from pathlib import Path
+          raw = os.environ.get("CORDN_SIGNING_BUNDLE", "")
+          if not raw:
+              print("::error::Missing Actions signing bundle secret.")
+              raise SystemExit(1)
+          try:
+              bundle = json.loads(raw)
+          except json.JSONDecodeError:
+              print("::error::Signing bundle secret is not valid JSON.")
+              raise SystemExit(1)
+          required = {"keystore_base64", "store_password", "key_alias", "key_password"}
+          if not isinstance(bundle, dict) or not required.issubset(bundle):
+              print("::error::Signing bundle secret is missing required fields.")
+              raise SystemExit(1)
+          path = Path(os.environ["RUNNER_TEMP"]) / "todd-cordn-release.p12"
+          path.write_bytes(base64.b64decode(bundle["keystore_base64"], validate=True))
+          path.chmod(0o600)
+          values = {
+              "CORDN_KEYSTORE_PATH": str(path),
+              "CORDN_KEYSTORE_PASSWORD": bundle["store_password"],
+              "CORDN_KEY_ALIAS": bundle["key_alias"],
+              "CORDN_KEY_PASSWORD": bundle["key_password"],
+          }
+          with open(os.environ["GITHUB_ENV"], "a") as out:
+              for name, value in values.items():
+                  if not value or "\n" in value or "\r" in value:
+                      raise SystemExit("Invalid signing bundle field: " + name)
+                  print("::add-mask::" + value)
+                  out.write(name + "=" + value + "\n")
+      - name: Configure Android version
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          core="${version%%-*}"
+          IFS=. read -r major minor patch <<< "$core"
+          version_code=$((major * 100000000 + minor * 1000000 + patch * 10000 + GITHUB_RUN_NUMBER % 10000))
+          echo "CORDN_ANDROID_VERSION_NAME=$version" >> "$GITHUB_ENV"
+          echo "CORDN_ANDROID_VERSION_CODE=$version_code" >> "$GITHUB_ENV"
+      - working-directory: apps/cordn-coordinator
+        run: pnpm install --frozen-lockfile
+      - name: Verify app Cargo.lock is current
+        run: cargo metadata --locked --manifest-path apps/cordn-coordinator/src-tauri/Cargo.toml > /dev/null
+      - name: Check frontend
+        working-directory: apps/cordn-coordinator
+        run: pnpm check
+      - name: Build signed APK
+        working-directory: apps/cordn-coordinator
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            : > "$RUNNER_TEMP/android-build.log"
+            set +e
+            pnpm exec tauri android build --apk --target ${{ matrix.target }} --ci 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -eq 0 ]; then exit 0; fi
+            if ! grep -Eq 'Received status code (429|502|503|504)' "$RUNNER_TEMP/android-build.log" || [ "$attempt" -eq 3 ]; then exit "$status"; fi
+            echo "Dependency repository throttled; retrying APK build (attempt $attempt)"
+            sleep $((attempt * 30))
+          done
+      - name: Test Android scheduler
+        working-directory: apps/cordn-coordinator/src-tauri/gen/android
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            set +e
+            ./gradlew :tauri-plugin-cordn-android-service:testDebugUnitTest --stacktrace 2>&1 | tee "$RUNNER_TEMP/android-build.log"
+            status=${PIPESTATUS[0]}
+            set -e
+            if [ "$status" -eq 0 ]; then exit 0; fi
+            if find ../../plugins/cordn-android-service/android/build/test-results/testDebugUnitTest -name 'TEST-*.xml' -print -quit 2>/dev/null | grep -q .; then exit "$status"; fi
+            if ! grep -Eq 'Received status code (429|502|503|504)' "$RUNNER_TEMP/android-build.log" || [ "$attempt" -eq 3 ]; then exit "$status"; fi
+            echo "Dependency repository throttled; retrying test setup (attempt $attempt)"
+            sleep $((attempt * 30))
+          done
+      - name: Verify and stage APK
+        working-directory: apps/cordn-coordinator
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          apk="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release.apk' ! -name '*unsigned*' -print -quit)"
+          test -n "$apk"
+          mkdir -p ../../release-android-out
+          output="../../release-android-out/cordn-coordinator-${CORDN_ANDROID_VERSION_NAME}-android-${ABI}.apk"
+          cp "$apk" "$output"
+          signer="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          details="$("$signer" verify --verbose --print-certs "$output")"
+          printf '%s\n' "$details"
+          aapt="$ANDROID_HOME/build-tools/36.0.0/aapt"
+          package="$("$aapt" dump badging "$output" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          test "$package" = "com.toddsmith456.cordn.coordinator"
+          version="$("$aapt" dump badging "$output" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p")"
+          test "$version" = "$CORDN_ANDROID_VERSION_NAME"
+          python ../../scripts/verify-android-abi.py "$output" "$ABI"
+          actual="$(printf '%s\n' "$details" | awk -F': ' '/Signer #1 certificate SHA-256 digest/{print $2}')"
+          expected="80f84f7d629664ebeca758e31b8a1e712c10d89f6efebec4dca2bb37ef0997d2"
+          test "$actual" = "$expected" || { echo "APK signer certificate mismatch" >&2; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android-${{ matrix.abi }}
+          path: release-android-out/*.apk
+          if-no-files-found: error
+
+  # Native ARM64 server package, using the repository's systemd nFPM manifest.
+  server-deb-arm64:
+    name: cordn-server Debian package (arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build cordn-server
+        run: cargo build --release --locked --features server -p cordn-server
+      - name: Package ARM64 DEB
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist-bin out-server
+          cp target/release/cordn-server dist-bin/cordn-server
+          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.47.0/nfpm_2.47.0_Linux_arm64.tar.gz -o /tmp/nfpm.tar.gz
+          tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
+          NFPM_ARCH=arm64 NFPM_VERSION="$VERSION" /tmp/nfpm pkg --config packaging/nfpm-systemd.yaml --packager deb --target out-server/
+          ls -lh out-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-server-arm64
+          path: out-server/*.deb
+          if-no-files-found: error
+
   # ============================================================================
   # 6. PUBLISH GITHUB RELEASE (desktop GUI only)
   # ============================================================================
   release:
-    if: always() && needs.gui-linux.result == 'success' && needs.gui-linux-i386.result == 'success' && needs.gui-flatpak.result == 'success' && needs.gui-alpine.result == 'success' && needs.gui-macos.result == 'success'
+    if: always() && needs.gui-linux.result == 'success' && needs.gui-linux-i386.result == 'success' && needs.gui-flatpak.result == 'success' && needs.gui-alpine.result == 'success' && needs.gui-macos.result == 'success' && needs.gui-windows.result == 'success' && needs.android-sdk-regression.result == 'success' && needs.android-release.result == 'success' && needs.server-deb-arm64.result == 'success'
     needs:
       - gui-linux
       - gui-linux-i386
@@ -380,29 +556,30 @@ jobs:
       - gui-alpine
       - gui-macos
       - gui-windows
+      - android-sdk-regression
+      - android-release
+      - server-deb-arm64
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
           path: artifacts
           merge-multiple: true
-      - name: Generate SHA256SUMS
+      - name: Select exact requested release matrix and generate checksums
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
         run: |
-          cd artifacts
-          rm -f SHA256SUMS
-          ls -lh
-          count="$(ls -1 | wc -l)"
-          echo "Total release files before SHA256SUMS: $count"
-          test "$count" -ge 8 || { echo "Expected >= 8 desktop package artifacts, got $count" >&2; exit 1; }
-          sha256sum * > SHA256SUMS
-          cat SHA256SUMS
-      - name: Create or update release
+          RELEASE_VERSION="${GITHUB_REF_NAME#v}" python scripts/prepare-unified-release.py
+          find release-files -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
+      - name: Create or update unified public release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: Todd's Coordinator ${{ github.ref_name }}
+          body_path: docs/android-release-notes.md
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
-            artifacts/*
+            release-files/*
