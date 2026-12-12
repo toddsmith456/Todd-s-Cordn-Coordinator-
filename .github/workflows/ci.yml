@@ -91,7 +91,29 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: |
+      - name: Clippy desktop GUI workspace
+        run: |
+          set -o pipefail
           mkdir -p apps/cordn-coordinator/build
           test -f apps/cordn-coordinator/build/index.html || printf '<!doctype html>\n' > apps/cordn-coordinator/build/index.html
-          cargo clippy --locked --manifest-path apps/cordn-coordinator/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path apps/cordn-coordinator/src-tauri/Cargo.toml --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/desktop-clippy.log"
+      - name: Surface desktop clippy diagnostics
+        if: failure()
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          log = Path(os.environ["RUNNER_TEMP"]) / "desktop-clippy.log"
+          if not log.exists():
+              raise SystemExit(0)
+          lines = log.read_text(errors="replace").splitlines()
+          matches = [i for i, line in enumerate(lines) if any(marker in line for marker in ("error:", "error[", "warning:", "pkg-config output", "The system library"))]
+          if not matches:
+              matches = list(range(max(0, len(lines) - 40), len(lines)))
+          seen = set()
+          for i in matches:
+              text = "\\n".join(lines[max(0, i-2):min(len(lines), i+7)])[:3000]
+              safe = text.replace("%", "%25").replace("\\r", "%0D").replace("\\n", "%0A")
+              if safe not in seen:
+                  seen.add(safe)
+                  print("::error title=Desktop clippy diagnostic::" + safe)
