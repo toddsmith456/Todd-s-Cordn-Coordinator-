@@ -2,13 +2,19 @@
 """Select and verify the public release's requested cross-platform assets."""
 from pathlib import Path
 import hashlib
+import json
 import os
 import shutil
-import sys
 
 version = os.environ.get("RELEASE_VERSION", "")
 if not version or any(ch not in "0123456789." for ch in version):
     raise SystemExit("RELEASE_VERSION must be a numeric dotted version, e.g. 0.5.19")
+app_config = json.loads(Path("apps/cordn-coordinator/src-tauri/tauri.conf.json").read_text())
+if app_config.get("version") != version:
+    raise SystemExit(f"Requested version {version} does not match app version {app_config.get('version')}")
+expected_certificate_line = "Signing-certificate SHA-256: `80f84f7d629664ebeca758e31b8a1e712c10d89f6efebec4dca2bb37ef0997d2`."
+if expected_certificate_line not in Path("docs/android-release-notes.md").read_text():
+    raise SystemExit("Android signing-certificate SHA-256 release-note line is missing or changed")
 
 root = Path("artifacts")
 out = Path("release-files")
