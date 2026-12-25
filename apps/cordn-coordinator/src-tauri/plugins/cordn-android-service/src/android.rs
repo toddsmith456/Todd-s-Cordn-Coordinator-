@@ -9,7 +9,7 @@ use std::{
 
 use cordn_core::Synchronous;
 use cordn_server::{
-    config::{ServerConfig, StorageBackend, StorageConfig},
+    config::{DiscoverabilityConfig, ServerConfig, StorageBackend, StorageConfig},
     runtime,
 };
 use jni::{
@@ -48,7 +48,9 @@ fn instances() -> &'static Mutex<HashMap<String, InstanceRuntime>> {
 
 fn with_instance<T>(instance_id: &str, f: impl FnOnce(&InstanceRuntime) -> T) -> T {
     let mut guard = instances().lock().unwrap();
-    let rt = guard.entry(instance_id.to_owned()).or_insert_with(InstanceRuntime::default);
+    let rt = guard
+        .entry(instance_id.to_owned())
+        .or_insert_with(InstanceRuntime::default);
     f(rt)
 }
 
@@ -81,41 +83,70 @@ fn jstring_to_string(env: &mut JNIEnv, s: &JString) -> Result<String, String> {
 
 #[no_mangle]
 pub extern "system" fn Java_org_cordn_coordinator_service_SetupTransfer_transfer(
-    mut env: JNIEnv, object: JObject, root: JString, path: JString, pass: JString, source: JString, version: JString,
+    mut env: JNIEnv,
+    object: JObject,
+    root: JString,
+    path: JString,
+    pass: JString,
+    source: JString,
+    version: JString,
 ) {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
-        let root = PathBuf::from(jstring_to_string(&mut env, &root)?);
-        let path = PathBuf::from(jstring_to_string(&mut env, &path)?);
-        let pass = jstring_to_string(&mut env, &pass)?;
-        let source = jstring_to_string(&mut env, &source)?;
-        if !source.is_empty() {
-            #[derive(serde::Deserialize)]
-            struct Item { id: String, name: String, key: String }
-            let items: Vec<Item> = serde_json::from_str(&source).map_err(|_| "Invalid registry")?;
-            let mut records = Vec::new();
-            for item in items {
-                let dir = root.join("instances").join(item.id);
-                records.push(cordn_backup::Record {
-                    name: item.name, key: item.key.into(),
-                    config: std::fs::read(dir.join("cordn-config.json")).map_err(|_| "Missing coordinator config")?,
-                    database: dir.join("cordn.sqlite"),
-                });
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
+            let root = PathBuf::from(jstring_to_string(&mut env, &root)?);
+            let path = PathBuf::from(jstring_to_string(&mut env, &path)?);
+            let pass = jstring_to_string(&mut env, &pass)?;
+            let source = jstring_to_string(&mut env, &source)?;
+            if !source.is_empty() {
+                #[derive(serde::Deserialize)]
+                struct Item {
+                    id: String,
+                    name: String,
+                    key: String,
+                }
+                let items: Vec<Item> =
+                    serde_json::from_str(&source).map_err(|_| "Invalid registry")?;
+                let mut records = Vec::new();
+                for item in items {
+                    let dir = root.join("instances").join(item.id);
+                    records.push(cordn_backup::Record {
+                        name: item.name,
+                        key: item.key.into(),
+                        config: std::fs::read(dir.join("cordn-config.json"))
+                            .map_err(|_| "Missing coordinator config")?,
+                        database: dir.join("cordn.sqlite"),
+                    });
+                }
+                let version = jstring_to_string(&mut env, &version)?;
+                return cordn_backup::export(&root, records, version, pass, &path)
+                    .map_err(|e| e.to_string());
             }
-            let version = jstring_to_string(&mut env, &version)?;
-            return cordn_backup::export(&root, records, version, pass, &path).map_err(|e| e.to_string());
-        }
-        let file = std::fs::File::open(path).map_err(|_| "Cannot open backup")?;
-        let stage = cordn_backup::inspect(&root, file, pass).map_err(|e| e.to_string())?;
-        // Keep the private staging guard alive until Kotlin finishes or cancels the batch.
-        let rows: Vec<_> = stage.records.iter().map(|r| serde_json::json!({
-            "name": r.name, "config": String::from_utf8_lossy(&r.config),
-            "key": r.key.as_str(), "database": r.database
-        })).collect();
-        let json = env.new_string(serde_json::Value::Array(rows).to_string()).map_err(|_| "Cannot prepare batch")?;
-        env.call_method(&object, "reviewAndInstall", "(Ljava/lang/String;)V", &[(&json).into()])
+            let file = std::fs::File::open(path).map_err(|_| "Cannot open backup")?;
+            let stage = cordn_backup::inspect(&root, file, pass).map_err(|e| e.to_string())?;
+            // Keep the private staging guard alive until Kotlin finishes or cancels the batch.
+            let rows: Vec<_> = stage
+                .records
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "name": r.name, "config": String::from_utf8_lossy(&r.config),
+                        "key": r.key.as_str(), "database": r.database
+                    })
+                })
+                .collect();
+            let json = env
+                .new_string(serde_json::Value::Array(rows).to_string())
+                .map_err(|_| "Cannot prepare batch")?;
+            env.call_method(
+                &object,
+                "reviewAndInstall",
+                "(Ljava/lang/String;)V",
+                &[(&json).into()],
+            )
             .map_err(|_| "Import failed")?;
-        Ok(())
-    })).unwrap_or_else(|_| Err("Backup failed".into()));
+            Ok(())
+        }))
+        .unwrap_or_else(|_| Err("Backup failed".into()));
     if let Err(message) = result {
         if !env.exception_check().unwrap_or(true) {
             let _ = env.throw_new("java/lang/IllegalStateException", message);
@@ -134,15 +165,30 @@ pub extern "system" fn Java_org_cordn_coordinator_service_CordnNative_runCoordin
     runtime_workers: jint,
 ) -> jstring {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let instance_id = jstring_to_string(&mut env, &instance_id).map_err(|_| native_failure("fatal", "Unable to read startup parameters"))?;
-        let config_json = jstring_to_string(&mut env, &config_json).map_err(|_| native_failure("fatal", "Unable to read startup parameters"))?;
-        let private_key_hex = jstring_to_string(&mut env, &private_key_hex).map_err(|_| native_failure("fatal", "Unable to read startup parameters"))?;
-        let data_dir = jstring_to_string(&mut env, &data_dir).map_err(|_| native_failure("fatal", "Unable to read startup parameters"))?;
+        let instance_id = jstring_to_string(&mut env, &instance_id)
+            .map_err(|_| native_failure("fatal", "Unable to read startup parameters"))?;
+        let config_json = jstring_to_string(&mut env, &config_json)
+            .map_err(|_| native_failure("fatal", "Unable to read startup parameters"))?;
+        let private_key_hex = jstring_to_string(&mut env, &private_key_hex)
+            .map_err(|_| native_failure("fatal", "Unable to read startup parameters"))?;
+        let data_dir = jstring_to_string(&mut env, &data_dir)
+            .map_err(|_| native_failure("fatal", "Unable to read startup parameters"))?;
         let data_dir = Path::new(&data_dir);
         init_logging(data_dir);
-        run_coordinator(&instance_id, &config_json, private_key_hex, data_dir, runtime_workers)
+        run_coordinator(
+            &instance_id,
+            &config_json,
+            private_key_hex,
+            data_dir,
+            runtime_workers,
+        )
     }))
-    .unwrap_or_else(|_| Err(native_failure("fatal", "Coordinator stopped unexpectedly; manual attention required")));
+    .unwrap_or_else(|_| {
+        Err(native_failure(
+            "fatal",
+            "Coordinator stopped unexpectedly; manual attention required",
+        ))
+    });
 
     match result {
         Ok(()) => std::ptr::null_mut(),
@@ -159,7 +205,9 @@ pub extern "system" fn Java_org_cordn_coordinator_service_CordnNative_stopCoordi
     _object: JObject,
     instance_id: JString,
 ) {
-    let Ok(instance_id) = jstring_to_string(&mut env, &instance_id) else { return; };
+    let Ok(instance_id) = jstring_to_string(&mut env, &instance_id) else {
+        return;
+    };
     with_instance(&instance_id, |rt| {
         rt.stop_requested.store(true, Ordering::SeqCst);
         if let Some(stop) = rt.stop_tx.lock().unwrap().take() {
@@ -174,7 +222,9 @@ pub extern "system" fn Java_org_cordn_coordinator_service_CordnNative_networkCha
     _object: JObject,
     instance_id: JString,
 ) {
-    let Ok(instance_id) = jstring_to_string(&mut env, &instance_id) else { return; };
+    let Ok(instance_id) = jstring_to_string(&mut env, &instance_id) else {
+        return;
+    };
     with_instance(&instance_id, |rt| {
         rt.network_changed.store(true, Ordering::Relaxed);
     });
@@ -186,7 +236,9 @@ pub extern "system" fn Java_org_cordn_coordinator_service_CordnNative_prepareSta
     _object: JObject,
     instance_id: JString,
 ) {
-    let Ok(instance_id) = jstring_to_string(&mut env, &instance_id) else { return; };
+    let Ok(instance_id) = jstring_to_string(&mut env, &instance_id) else {
+        return;
+    };
     with_instance(&instance_id, |rt| {
         rt.stop_requested.store(false, Ordering::SeqCst);
     });
@@ -195,7 +247,10 @@ pub extern "system" fn Java_org_cordn_coordinator_service_CordnNative_prepareSta
 fn init_logging(_data_dir: &Path) {
     // A process-global subscriber cannot isolate instances or bound output safely.
     LOGGING.call_once(|| {
-        let _ = tracing_subscriber::fmt().with_ansi(false).with_writer(std::io::sink).try_init();
+        let _ = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::io::sink)
+            .try_init();
     });
 }
 
@@ -208,7 +263,10 @@ fn run_coordinator(
 ) -> Result<(), String> {
     let already_running = with_instance(instance_id, |rt| rt.running.swap(true, Ordering::SeqCst));
     if already_running {
-        return Err(native_failure("fatal", "Coordinator worker is already active"));
+        return Err(native_failure(
+            "fatal",
+            "Coordinator worker is already active",
+        ));
     }
     struct ResetRunning<'a>(&'a str);
     impl Drop for ResetRunning<'_> {
@@ -221,9 +279,11 @@ fn run_coordinator(
     }
     let _reset = ResetRunning(instance_id);
 
-    let config: CoordinatorConfig =
-        serde_json::from_str(config_json).map_err(|_| native_failure("fatal", "Coordinator configuration is invalid"))?;
-    config.validate().map_err(|_| native_failure("fatal", "Coordinator configuration is invalid"))?;
+    let config: CoordinatorConfig = serde_json::from_str(config_json)
+        .map_err(|_| native_failure("fatal", "Coordinator configuration is invalid"))?;
+    config
+        .validate()
+        .map_err(|_| native_failure("fatal", "Coordinator configuration is invalid"))?;
     let server_config = server_config(config, private_key_hex, data_dir);
     let status_path = data_dir.join("cordn-status.json");
     let (stop_tx, stop_rx) = oneshot::channel();
@@ -238,8 +298,12 @@ fn run_coordinator(
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
-    if (1..=2).contains(&runtime_workers) { builder.worker_threads(runtime_workers as usize); }
-    let tokio_runtime = builder.build().map_err(|_| native_failure("fatal", "Could not create coordinator runtime"))?;
+    if (1..=2).contains(&runtime_workers) {
+        builder.worker_threads(runtime_workers as usize);
+    }
+    let tokio_runtime = builder
+        .build()
+        .map_err(|_| native_failure("fatal", "Could not create coordinator runtime"))?;
     let result = tokio_runtime.block_on(async {
         // Stop may have arrived while configuration or identity was loading. The
         // same cancellation receiver remains in use for startup and normal run.
@@ -290,16 +354,25 @@ fn run_coordinator(
     });
 
     match result {
-        Ok(()) => write_status(&status_path, &ServiceStatus::default()).map_err(|_| native_failure("fatal", "Unable to save coordinator status; check storage")),
+        Ok(()) => write_status(&status_path, &ServiceStatus::default()).map_err(|_| {
+            native_failure("fatal", "Unable to save coordinator status; check storage")
+        }),
         Err(error) => {
             let _ = write_status(
                 &status_path,
                 &ServiceStatus {
                     state: "error".into(),
                     public_key: None,
-                    last_error: Some(serde_json::from_str::<serde_json::Value>(&error).ok()
-                        .and_then(|v| v.get("message").and_then(|m| m.as_str()).map(str::to_owned))
-                        .unwrap_or_else(|| "Coordinator error; manual attention required".into())),
+                    last_error: Some(
+                        serde_json::from_str::<serde_json::Value>(&error)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("message").and_then(|m| m.as_str()).map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| {
+                                "Coordinator error; manual attention required".into()
+                            }),
+                    ),
                     battery_exempt: false,
                     ..ServiceStatus::default()
                 },
@@ -327,12 +400,20 @@ fn server_config(
             sqlite_synchronous: Synchronous::Normal,
         },
         max_age_ms: i64::from(config.max_age_days) * 86_400_000,
+        discoverability: DiscoverabilityConfig {
+            // No hardcoded fallback relays: self-description publications go
+            // only to the relays the user configured (parity with desktop).
+            fallback_relay_urls: Vec::new(),
+            ..DiscoverabilityConfig::default()
+        },
         ..ServerConfig::default()
     }
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
-    value.map(|value| value.trim().to_owned()).filter(|value| !value.is_empty())
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 pub(crate) struct PublishRelayListRequest {
@@ -346,20 +427,30 @@ pub(crate) struct PublishRelayListResult {
     pub targets: Vec<String>,
 }
 
-pub(crate) fn publish_relay_list(req: PublishRelayListRequest) -> crate::Result<PublishRelayListResult> {
+pub(crate) fn publish_relay_list(
+    req: PublishRelayListRequest,
+) -> crate::Result<PublishRelayListResult> {
     use nostr_sdk::prelude::*;
-    if req.relay_urls.is_empty() {
-        return Err(crate::Error::InvalidConfig("at least one relay URL is required".into()));
+    // Relays come only from the user's Settings; nothing is hardcoded
+    // (parity with desktop).
+    let relay_urls: Vec<String> = req
+        .relay_urls
+        .iter()
+        .map(|u| u.trim().trim_end_matches('/').to_owned())
+        .filter(|u| !u.is_empty())
+        .collect();
+    if relay_urls.is_empty() {
+        return Err(crate::Error::InvalidConfig(
+            "no relays configured - add relay URLs in Settings first".into(),
+        ));
     }
-    let fallbacks: Vec<String> = vec![
-        "wss://purplepag.es".into(), "wss://relay.damus.io".into(),
-        "wss://relay.primal.net".into(), "wss://nos.lol".into(), "wss://relay.nostr.net".into(),
-    ];
-    let mut all_targets: Vec<String> = req.relay_urls.iter().chain(fallbacks.iter())
-        .map(|u| u.trim().trim_end_matches('/').to_owned()).filter(|u| !u.is_empty()).collect();
-    all_targets.sort(); all_targets.dedup();
+    let mut all_targets = relay_urls.clone();
+    all_targets.sort();
+    all_targets.dedup();
 
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .map_err(|e| crate::Error::InvalidConfig(format!("tokio runtime: {e}")))?;
     rt.block_on(async {
         let publish_future = async {
@@ -367,53 +458,91 @@ pub(crate) fn publish_relay_list(req: PublishRelayListRequest) -> crate::Result<
                 .map_err(|e| crate::Error::InvalidConfig(format!("invalid private key: {e}")))?;
             let keys = Keys::new(secret_key);
             let client = nostr_sdk::Client::new(keys);
-            for url in &all_targets { let _ = client.add_relay(url.as_str()).await; }
+            for url in &all_targets {
+                let _ = client.add_relay(url.as_str()).await;
+            }
             client.connect().await;
-            client.wait_for_connection(std::time::Duration::from_secs(10)).await;
+            client
+                .wait_for_connection(std::time::Duration::from_secs(10))
+                .await;
             let connected = client.relays().await.values().any(|r| r.is_connected());
             if !connected {
                 client.disconnect().await;
-                return Err(crate::Error::InvalidConfig("could not connect to any relay (check network/relay URLs)".into()));
+                return Err(crate::Error::InvalidConfig(
+                    "could not connect to any relay (check network/relay URLs)".into(),
+                ));
             }
-            let tags: Vec<Tag> = req.relay_urls.iter().filter_map(|url| {
-                let trimmed = url.trim().trim_end_matches('/'); Tag::parse(["r", trimmed]).ok()
-            }).collect();
+            let tags: Vec<Tag> = req
+                .relay_urls
+                .iter()
+                .filter_map(|url| {
+                    let trimmed = url.trim().trim_end_matches('/');
+                    Tag::parse(["r", trimmed]).ok()
+                })
+                .collect();
             let builder = EventBuilder::new(Kind::Custom(10002), "").tags(tags);
-            let result = client.send_event_builder_to(all_targets.clone(), builder).await;
+            let result = client
+                .send_event_builder_to(all_targets.clone(), builder)
+                .await;
             client.disconnect().await;
             match result {
                 Ok(output) => {
-                    let failed_urls: std::collections::HashSet<String> = output.failed.keys()
-                        .map(|url| url.to_string().trim_end_matches('/').to_owned()).collect();
-                    let sent = all_targets.iter().filter(|t| !failed_urls.contains(t.as_str())).count();
+                    let failed_urls: std::collections::HashSet<String> = output
+                        .failed
+                        .keys()
+                        .map(|url| url.to_string().trim_end_matches('/').to_owned())
+                        .collect();
+                    let sent = all_targets
+                        .iter()
+                        .filter(|t| !failed_urls.contains(t.as_str()))
+                        .count();
                     let failed = failed_urls.len();
-                    if sent == 0 { return Err(crate::Error::InvalidConfig("publish failed: no relay accepted the event".into())); }
-                    Ok(PublishRelayListResult { sent, failed, targets: all_targets })
+                    if sent == 0 {
+                        return Err(crate::Error::InvalidConfig(
+                            "publish failed: no relay accepted the event".into(),
+                        ));
+                    }
+                    Ok(PublishRelayListResult {
+                        sent,
+                        failed,
+                        targets: all_targets,
+                    })
                 }
-                Err(error) => Err(crate::Error::InvalidConfig(format!("publish failed: {error}"))),
+                Err(error) => Err(crate::Error::InvalidConfig(format!(
+                    "publish failed: {error}"
+                ))),
             }
         };
         match tokio::time::timeout(std::time::Duration::from_secs(30), publish_future).await {
             Ok(result) => result,
-            Err(_) => Err(crate::Error::InvalidConfig("publish timed out after 30s (check network/relay connectivity)".into())),
+            Err(_) => Err(crate::Error::InvalidConfig(
+                "publish timed out after 30s (check network/relay connectivity)".into(),
+            )),
         }
     })
 }
 
 fn write_status(path: &Path, status: &ServiceStatus) -> Result<(), String> {
-    let parent = path.parent().ok_or_else(|| "status path has no parent".to_string())?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "status path has no parent".to_string())?;
     std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     let mut status = status.clone();
     if status.public_key.is_none() {
         if let Ok(previous) = std::fs::read(path)
             .map_err(|error| error.to_string())
-            .and_then(|bytes| serde_json::from_slice::<ServiceStatus>(&bytes).map_err(|e| e.to_string()))
+            .and_then(|bytes| {
+                serde_json::from_slice::<ServiceStatus>(&bytes).map_err(|e| e.to_string())
+            })
         {
             status.public_key = previous.public_key;
         }
     }
     let temporary = PathBuf::from(format!("{}.tmp", path.display()));
-    std::fs::write(&temporary, serde_json::to_vec(&status).map_err(|error| error.to_string())?)
-        .map_err(|error| error.to_string())?;
+    std::fs::write(
+        &temporary,
+        serde_json::to_vec(&status).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
     std::fs::rename(temporary, path).map_err(|error| error.to_string())
 }

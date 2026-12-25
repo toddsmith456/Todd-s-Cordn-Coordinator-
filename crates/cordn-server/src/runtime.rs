@@ -285,6 +285,17 @@ fn build_transport_config(cfg: &ServerConfig) -> NostrServerTransportConfig {
         .with_encryption_mode(EncryptionMode::Optional)
         .with_gift_wrap_mode(GiftWrapMode::Optional)
         .with_server_info(server_info)
+        // Relay resilience: one unresponsive relay (ping-timeout flaps, slow OK
+        // acks) can hold responses past the SDK defaults — a 300s session
+        // timeout and 60s route retention for the event-route correlation
+        // store. Once those entries are gone, the response fails with "No
+        // session for client" / "No client found for response correlation"
+        // and the client sees the coordinator as unreachable through that
+        // relay even though it is running. Keep sessions and routes alive
+        // well past the rmcp request timeout (60s) so a flapping relay only
+        // delays delivery, never breaks it.
+        .with_session_timeout(std::time::Duration::from_secs(900))
+        .with_request_timeout(std::time::Duration::from_secs(180))
         // CEP-41 streams are opt-in; keep 120s of idle/probe time for quiet
         // group subscriptions rather than the SDK's shorter default.
         .with_open_stream(

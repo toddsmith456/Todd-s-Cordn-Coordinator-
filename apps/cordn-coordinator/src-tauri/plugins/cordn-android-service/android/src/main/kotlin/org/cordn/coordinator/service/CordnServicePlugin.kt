@@ -249,9 +249,11 @@ class CordnServicePlugin(private val activity: Activity) : Plugin(activity) {
             val configFile = File(dir(instanceId), "cordn-config.json")
             val config = readObject(configFile)
             val urls = config?.optJSONArray("relayUrls")
+            // Relays come only from the user's Settings; nothing is hardcoded
+            // (parity with desktop).
             val relayUrls = if (urls != null) (0 until urls.length()).map { urls.getString(it) }
-                else listOf("wss://relay.contextvm.org", "wss://relay.nostr.net")
-            if (relayUrls.isEmpty()) return invoke.reject("No relay URLs configured")
+                else emptyList()
+            if (relayUrls.isEmpty()) return invoke.reject("No relays configured - add relay URLs in Settings first")
             val response = JSObject()
             response.put("privateKeyHex", privateKeyHex)
             val urlsArray = JSONArray(); relayUrls.forEach { urlsArray.put(it) }; response.put("relayUrls", urlsArray)

@@ -26,10 +26,8 @@ pub struct CoordinatorConfig {
 impl Default for CoordinatorConfig {
     fn default() -> Self {
         Self {
-            relay_urls: vec![
-                "wss://relay.contextvm.org".into(),
-                "wss://relay.nostr.net".into(),
-            ],
+            // No relays are baked in; the user configures them in Settings.
+            relay_urls: Vec::new(),
             server_name: "cordn-server".into(),
             server_about: None,
             server_website: None,

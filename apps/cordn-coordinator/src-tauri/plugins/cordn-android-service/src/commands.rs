@@ -1,7 +1,11 @@
 use tauri::{command, AppHandle, Runtime};
 
 #[command]
-pub(crate) async fn backup<R: Runtime>(app: AppHandle<R>, export: bool, password: String) -> Result<String, String> {
+pub(crate) async fn backup<R: Runtime>(
+    app: AppHandle<R>,
+    export: bool,
+    password: String,
+) -> Result<String, String> {
     use tauri_plugin_dialog::DialogExt;
     tauri::async_runtime::spawn_blocking(move || {
         let picker = app.dialog().file();
@@ -9,19 +13,27 @@ pub(crate) async fn backup<R: Runtime>(app: AppHandle<R>, export: bool, password
             picker.set_file_name("cordn-setup.age").blocking_save_file()
         } else {
             picker.blocking_pick_file()
-        }.ok_or("Cancelled")?;
-        app.cordn_android_service().backup(&app, file, export, password)
-    }).await.map_err(|_| "Backup task failed".to_owned())?
+        }
+        .ok_or("Cancelled")?;
+        app.cordn_android_service()
+            .backup(&app, file, export, password)
+    })
+    .await
+    .map_err(|_| "Backup task failed".to_owned())?
 }
 
 use crate::{
     ConfigResponse, CordnAndroidServiceExt, CreateInstanceRequest, DeleteInstanceRequest,
     EncodePubkeyRequest, InstanceRequest, InstanceStartRequest, InstancesResponse, PubkeyDisplay,
-    PublishRelayListResponse, RenameInstanceRequest, ServiceDiagnostics, ServiceStatus, StartRequest,
+    PublishRelayListResponse, RenameInstanceRequest, ServiceDiagnostics, ServiceStatus,
+    StartRequest,
 };
 
 #[command]
-pub(crate) fn start<R: Runtime>(app: AppHandle<R>, payload: StartRequest) -> crate::Result<ServiceStatus> {
+pub(crate) fn start<R: Runtime>(
+    app: AppHandle<R>,
+    payload: StartRequest,
+) -> crate::Result<ServiceStatus> {
     app.cordn_android_service().start(payload)
 }
 
@@ -70,7 +82,8 @@ pub(crate) fn request_battery_exemption<R: Runtime>(app: AppHandle<R>) -> crate:
 
 #[command]
 pub(crate) fn request_notification_permission<R: Runtime>(app: AppHandle<R>) -> crate::Result<()> {
-    app.cordn_android_service().request_notification_permission()
+    app.cordn_android_service()
+        .request_notification_permission()
 }
 
 #[command]
@@ -184,7 +197,8 @@ pub(crate) async fn publish_relay_list_instance<R: Runtime>(
 ) -> crate::Result<PublishRelayListResponse> {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        app.cordn_android_service().publish_relay_list_instance(payload)
+        app.cordn_android_service()
+            .publish_relay_list_instance(payload)
     })
     .await
     .map_err(|e| crate::Error::InvalidConfig(format!("publish task failed: {e}")))?
@@ -196,5 +210,6 @@ pub(crate) fn restart_schedule_instance<R: Runtime>(
     instance_id: String,
     payload: serde_json::Value,
 ) -> crate::Result<serde_json::Value> {
-    app.cordn_android_service().restart_schedule_instance(&instance_id, payload)
+    app.cordn_android_service()
+        .restart_schedule_instance(&instance_id, payload)
 }

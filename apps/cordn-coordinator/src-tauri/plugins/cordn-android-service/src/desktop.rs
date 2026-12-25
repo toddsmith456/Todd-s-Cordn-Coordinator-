@@ -10,7 +10,7 @@ use std::{
 use chrono::{Days, Local, NaiveTime, TimeZone};
 use cordn_core::Synchronous;
 use cordn_server::{
-    config::{ServerConfig, StorageBackend, StorageConfig},
+    config::{DiscoverabilityConfig, ServerConfig, StorageBackend, StorageConfig},
     runtime,
 };
 use rusqlite::{Connection, OpenFlags};
@@ -20,14 +20,19 @@ use tokio::sync::oneshot;
 
 use crate::{
     ConfigResponse, CoordinatorConfig, CreateInstanceRequest, DeleteInstanceRequest,
-    EncodePubkeyRequest, InstanceInfo, InstanceRequest,
-    InstanceStartRequest, InstanceStatus, InstancesResponse, PubkeyDisplay,
-    PublishRelayListResponse, RenameInstanceRequest, ServiceDiagnostics, ServiceStatus,
-    StartRequest, DEFAULT_INSTANCE_ID, DEFAULT_INSTANCE_NAME, MAX_INSTANCES,
+    EncodePubkeyRequest, InstanceInfo, InstanceRequest, InstanceStartRequest, InstanceStatus,
+    InstancesResponse, PubkeyDisplay, PublishRelayListResponse, RenameInstanceRequest,
+    ServiceDiagnostics, ServiceStatus, StartRequest, DEFAULT_INSTANCE_ID, DEFAULT_INSTANCE_NAME,
+    MAX_INSTANCES,
 };
 
 const MAX_LOG_BYTES: u64 = 64 * 1024;
 const INSTANCES_FILE: &str = "instances.json";
+
+/// Bounded auto-restart for unexpected worker exits (manual stops and the
+/// scheduled-restart path are excluded). Backoff grows per attempt.
+const AUTO_RESTART_LIMIT: usize = 3;
+const AUTO_RESTART_BACKOFF_MS: [u64; 3] = [5_000, 20_000, 60_000];
 
 static LOGGING: Once = Once::new();
 
@@ -76,6 +81,9 @@ struct WorkerState {
     public_key: Option<String>,
     last_error: Option<String>,
     manually_stopped: bool,
+    auto_restarts: usize,
+    suppress_auto_restart: bool,
+    next_retry_at_ms: Option<u64>,
     stop_tx: Option<oneshot::Sender<()>>,
     schedule_cancel: Option<oneshot::Sender<()>>,
 }
@@ -158,9 +166,7 @@ fn validate_instance_id(instance_id: &str) -> crate::Result<()> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if !ok {
-        return Err(crate::Error::InvalidConfig(
-            "invalid instance id".into(),
-        ));
+        return Err(crate::Error::InvalidConfig("invalid instance id".into()));
     }
     Ok(())
 }
@@ -173,9 +179,16 @@ fn load_instances_index(data_dir: &Path) -> Option<Vec<InstanceInfo>> {
     read_json::<Vec<InstanceInfo>>(&instances_index_path(data_dir))
 }
 
-fn save_instances_index(data_dir: &Path, instances: &HashMap<String, InstanceRuntime>) -> crate::Result<()> {
+fn save_instances_index(
+    data_dir: &Path,
+    instances: &HashMap<String, InstanceRuntime>,
+) -> crate::Result<()> {
     let mut list: Vec<InstanceInfo> = instances.values().map(|rt| rt.info.clone()).collect();
-    list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    list.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     write_atomic(&instances_index_path(data_dir), &serde_json::to_vec(&list)?)
 }
 
@@ -202,9 +215,15 @@ fn load_or_migrate_instances(data_dir: &Path) -> crate::Result<HashMap<String, I
     }
 
     // Legacy migration: existing single-instance layout at data_dir root.
-    let has_legacy = ["cordn-config.json", "cordn-identity.json", "cordn-status.json", "cordn.sqlite", "cordn.log"]
-        .iter()
-        .any(|name| data_dir.join(name).exists());
+    let has_legacy = [
+        "cordn-config.json",
+        "cordn-identity.json",
+        "cordn-status.json",
+        "cordn.sqlite",
+        "cordn.log",
+    ]
+    .iter()
+    .any(|name| data_dir.join(name).exists());
     let mut map = HashMap::new();
     let default_info = InstanceInfo {
         id: DEFAULT_INSTANCE_ID.into(),
@@ -229,13 +248,15 @@ fn load_or_migrate_instances(data_dir: &Path) -> crate::Result<HashMap<String, I
             if src.exists() {
                 let dst = dir.join(name);
                 if !dst.exists() {
-                    let _ = fs::rename(&src, &dst).or_else(|_| fs::copy(&src, &dst).map(|_| ())).map(|_| {
-                        // If copied, remove source to avoid stale duplicate.
-                        if src.exists() && src != dst {
-                            // rename succeeded means src gone; copy case: try remove
-                            let _ = fs::remove_file(&src);
-                        }
-                    });
+                    let _ = fs::rename(&src, &dst)
+                        .or_else(|_| fs::copy(&src, &dst).map(|_| ()))
+                        .map(|_| {
+                            // If copied, remove source to avoid stale duplicate.
+                            if src.exists() && src != dst {
+                                // rename succeeded means src gone; copy case: try remove
+                                let _ = fs::remove_file(&src);
+                            }
+                        });
                 }
             }
         }
@@ -272,27 +293,49 @@ fn hydrate_worker_state(data_dir: &Path, rt: &mut InstanceRuntime) {
 }
 
 impl<R: Runtime> CordnAndroidService<R> {
-    pub fn backup(&self, app: &AppHandle<R>, file: tauri_plugin_dialog::FilePath, export: bool, password: String) -> Result<String, String> {
+    pub fn backup(
+        &self,
+        app: &AppHandle<R>,
+        file: tauri_plugin_dialog::FilePath,
+        export: bool,
+        password: String,
+    ) -> Result<String, String> {
         use cordn_backup::desktop::{install, preview, save};
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
         let root = &self.inner.data_dir;
         let path = file.into_path().map_err(|e| e.to_string())?;
         if export {
             let guard = self.inner.instances.lock().unwrap();
-            if self.inner.active.load(std::sync::atomic::Ordering::SeqCst) != 0 || guard.values().any(|rt| !matches!(rt.worker.state.as_str(), "stopped" | "error")) {
+            if self.inner.active.load(std::sync::atomic::Ordering::SeqCst) != 0
+                || guard
+                    .values()
+                    .any(|rt| !matches!(rt.worker.state.as_str(), "stopped" | "error"))
+            {
                 return Err("Stop all coordinators and wait for shutdown before exporting".into());
             }
-            save(root, &path, password, &app.package_info().version.to_string()).map_err(|e| e.to_string())?;
+            save(
+                root,
+                &path,
+                password,
+                &app.package_info().version.to_string(),
+            )
+            .map_err(|e| e.to_string())?;
             return Ok("Encrypted backup exported".into());
         }
-        let stage = cordn_backup::inspect(root, File::open(path).map_err(|e| e.to_string())?, password).map_err(|e| e.to_string())?;
+        let stage =
+            cordn_backup::inspect(root, File::open(path).map_err(|e| e.to_string())?, password)
+                .map_err(|e| e.to_string())?;
         let count = self.inner.instances.lock().unwrap().len();
         let summary = preview(&stage, count);
         if count + stage.records.len() > MAX_INSTANCES {
             return Err(format!("{summary}\nNot enough slots. Nothing imported."));
         }
-        if !app.dialog().message(format!("{summary}\nAdd all as new, stopped coordinators?"))
-            .buttons(MessageDialogButtons::YesNo).blocking_show() {
+        if !app
+            .dialog()
+            .message(format!("{summary}\nAdd all as new, stopped coordinators?"))
+            .buttons(MessageDialogButtons::YesNo)
+            .blocking_show()
+        {
             return Ok("Cancelled".into());
         }
         let mut guard = self.inner.instances.lock().unwrap();
@@ -303,8 +346,15 @@ impl<R: Runtime> CordnAndroidService<R> {
         let mut names = vec![];
         for item in install(root, stage).map_err(|e| e.to_string())? {
             names.push(item.name.clone());
-            let info = InstanceInfo { id: item.id, name: item.name, created_at: item.created_at };
-            let mut rt = InstanceRuntime { info, worker: WorkerState::stopped() };
+            let info = InstanceInfo {
+                id: item.id,
+                name: item.name,
+                created_at: item.created_at,
+            };
+            let mut rt = InstanceRuntime {
+                info,
+                worker: WorkerState::stopped(),
+            };
             hydrate_worker_state(root, &mut rt);
             guard.insert(rt.info.id.clone(), rt);
         }
@@ -315,7 +365,11 @@ impl<R: Runtime> CordnAndroidService<R> {
         let instances = {
             let guard = self.inner.instances.lock().unwrap();
             let mut list: Vec<InstanceInfo> = guard.values().map(|rt| rt.info.clone()).collect();
-            list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+            list.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
             list
         };
         let mut out = Vec::with_capacity(instances.len());
@@ -329,7 +383,11 @@ impl<R: Runtime> CordnAndroidService<R> {
                     .unwrap_or_default()
             };
             let config = read_json::<CoordinatorConfig>(&dir.join("cordn-config.json"));
-            out.push(InstanceStatus { instance: info, status, config });
+            out.push(InstanceStatus {
+                instance: info,
+                status,
+                config,
+            });
         }
         Ok(InstancesResponse { instances: out })
     }
@@ -398,7 +456,10 @@ impl<R: Runtime> CordnAndroidService<R> {
         Ok(info)
     }
 
-    pub fn delete_instance(&self, payload: DeleteInstanceRequest) -> crate::Result<InstancesResponse> {
+    pub fn delete_instance(
+        &self,
+        payload: DeleteInstanceRequest,
+    ) -> crate::Result<InstancesResponse> {
         validate_instance_id(&payload.instance_id)?;
         let mut guard = self.inner.instances.lock().unwrap();
         if guard.len() <= 1 {
@@ -409,7 +470,10 @@ impl<R: Runtime> CordnAndroidService<R> {
         let rt = guard
             .get(&payload.instance_id)
             .ok_or_else(|| crate::Error::InvalidConfig("unknown instance".into()))?;
-        if matches!(rt.worker.state.as_str(), "starting" | "running" | "stopping") {
+        if matches!(
+            rt.worker.state.as_str(),
+            "starting" | "running" | "stopping"
+        ) {
             return Err(crate::Error::InvalidConfig(
                 "Stop the coordinator before deleting it".into(),
             ));
@@ -432,7 +496,11 @@ impl<R: Runtime> CordnAndroidService<R> {
             return Ok(rt.info.id.clone());
         }
         let mut list: Vec<_> = guard.values().map(|rt| rt.info.clone()).collect();
-        list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        list.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         list.first()
             .map(|i| i.id.clone())
             .ok_or_else(|| crate::Error::InvalidConfig("no coordinator instances".into()))
@@ -504,14 +572,17 @@ impl<R: Runtime> CordnAndroidService<R> {
 
         let dir = instance_dir(&self.inner.data_dir, &payload.instance_id);
         let mut guard = self.inner.instances.lock().unwrap();
-        let rt = guard.get_mut(&payload.instance_id)
+        let rt = guard
+            .get_mut(&payload.instance_id)
             .ok_or_else(|| crate::Error::InvalidConfig("unknown instance".into()))?;
-        if matches!(rt.worker.state.as_str(), "starting" | "running" | "stopping") {
+        if matches!(
+            rt.worker.state.as_str(),
+            "starting" | "running" | "stopping"
+        ) {
             return Ok(build_status(&dir, &rt.worker));
         }
         fs::create_dir_all(&dir)?;
-        let private_key =
-            get_or_create_identity(&dir, payload.private_key_hex.as_deref())?;
+        let private_key = get_or_create_identity(&dir, payload.private_key_hex.as_deref())?;
         write_atomic(
             &dir.join("cordn-config.json"),
             &serde_json::to_vec(&payload.config)?,
@@ -520,9 +591,17 @@ impl<R: Runtime> CordnAndroidService<R> {
         rt.worker.manually_stopped = false;
         rt.worker.state = "starting".into();
         rt.worker.last_error = None;
+        rt.worker.auto_restarts = 0;
+        rt.worker.next_retry_at_ms = None;
+        rt.worker.suppress_auto_restart = false;
         drop(guard);
 
-        spawn_worker(self.inner.clone(), payload.instance_id.clone(), payload.config, private_key);
+        spawn_worker(
+            self.inner.clone(),
+            payload.instance_id.clone(),
+            payload.config,
+            private_key,
+        );
         reschedule_timer(&self.inner, &payload.instance_id);
 
         let guard = self.inner.instances.lock().unwrap();
@@ -540,6 +619,7 @@ impl<R: Runtime> CordnAndroidService<R> {
             .get_mut(&payload.instance_id)
             .ok_or_else(|| crate::Error::InvalidConfig("unknown instance".into()))?;
         rt.worker.manually_stopped = true;
+        rt.worker.next_retry_at_ms = None;
         if let Some(tx) = rt.worker.stop_tx.take() {
             rt.worker.state = "stopping".into();
             let _ = tx.send(());
@@ -568,7 +648,10 @@ impl<R: Runtime> CordnAndroidService<R> {
         Ok(ConfigResponse { config })
     }
 
-    pub fn diagnostics_instance(&self, payload: InstanceRequest) -> crate::Result<ServiceDiagnostics> {
+    pub fn diagnostics_instance(
+        &self,
+        payload: InstanceRequest,
+    ) -> crate::Result<ServiceDiagnostics> {
         validate_instance_id(&payload.instance_id)?;
         let dir = instance_dir(&self.inner.data_dir, &payload.instance_id);
         let db_path = dir.join("cordn.sqlite");
@@ -636,7 +719,10 @@ impl<R: Runtime> CordnAndroidService<R> {
         Ok(build_status(&dir, &rt.worker))
     }
 
-    pub fn reset_identity_instance(&self, payload: InstanceRequest) -> crate::Result<ServiceStatus> {
+    pub fn reset_identity_instance(
+        &self,
+        payload: InstanceRequest,
+    ) -> crate::Result<ServiceStatus> {
         validate_instance_id(&payload.instance_id)?;
         let dir = instance_dir(&self.inner.data_dir, &payload.instance_id);
         let mut guard = self.inner.instances.lock().unwrap();
@@ -671,91 +757,110 @@ impl<R: Runtime> CordnAndroidService<R> {
         Ok(())
     }
 
-    pub fn publish_relay_list_instance(&self, payload: InstanceRequest) -> crate::Result<PublishRelayListResponse> {
+    pub fn publish_relay_list_instance(
+        &self,
+        payload: InstanceRequest,
+    ) -> crate::Result<PublishRelayListResponse> {
         validate_instance_id(&payload.instance_id)?;
         let dir = instance_dir(&self.inner.data_dir, &payload.instance_id);
         let private_key = get_or_create_identity(&dir, None)?;
-        let config = read_json::<CoordinatorConfig>(&dir.join("cordn-config.json"))
-            .unwrap_or_default();
-        let relay_urls = if config.relay_urls.is_empty() {
-            CoordinatorConfig::default().relay_urls
-        } else {
-            config.relay_urls
-        };
+        let config =
+            read_json::<CoordinatorConfig>(&dir.join("cordn-config.json")).unwrap_or_default();
+        // Relays come only from the user's Settings; nothing is hardcoded.
+        let relay_urls: Vec<String> = config
+            .relay_urls
+            .iter()
+            .map(|u| u.trim().trim_end_matches('/').to_owned())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if relay_urls.is_empty() {
+            return Err(crate::Error::InvalidConfig(
+                "no relays configured - add relay URLs in Settings first".into(),
+            ));
+        }
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| crate::Error::InvalidConfig(e.to_string()))?;
-        let (sent, failed, targets) = rt.block_on(async {
-            use nostr_sdk::prelude::*;
-            let fallbacks: Vec<String> = vec![
-                "wss://purplepag.es".into(),
-                "wss://relay.damus.io".into(),
-                "wss://relay.primal.net".into(),
-                "wss://nos.lol".into(),
-                "wss://relay.nostr.net".into(),
-            ];
-            let mut all_targets: Vec<String> = relay_urls
-                .iter()
-                .chain(fallbacks.iter())
-                .map(|u| u.trim().trim_end_matches('/').to_owned())
-                .filter(|u| !u.is_empty())
-                .collect();
-            all_targets.sort();
-            all_targets.dedup();
+        let (sent, failed, targets) = rt
+            .block_on(async {
+                use nostr_sdk::prelude::*;
+                let mut all_targets = relay_urls.clone();
+                all_targets.sort();
+                all_targets.dedup();
 
-            let publish_future = async {
-                let secret_key = SecretKey::from_hex(&private_key)
-                    .map_err(|e| format!("invalid private key: {e}"))?;
-                let keys = Keys::new(secret_key);
-                let client = nostr_sdk::Client::new(keys);
-                for url in &all_targets {
-                    let _ = client.add_relay(url.as_str()).await;
-                }
-                client.connect().await;
-                client
-                    .wait_for_connection(std::time::Duration::from_secs(10))
-                    .await;
-                let connected = client.relays().await.values().any(|r| r.is_connected());
-                if !connected {
+                let publish_future = async {
+                    let secret_key = SecretKey::from_hex(&private_key)
+                        .map_err(|e| format!("invalid private key: {e}"))?;
+                    let keys = Keys::new(secret_key);
+                    let client = nostr_sdk::Client::new(keys);
+                    for url in &all_targets {
+                        let _ = client.add_relay(url.as_str()).await;
+                    }
+                    client.connect().await;
+                    client
+                        .wait_for_connection(std::time::Duration::from_secs(10))
+                        .await;
+                    let connected = client.relays().await.values().any(|r| r.is_connected());
+                    if !connected {
+                        client.disconnect().await;
+                        return Err(
+                            "could not connect to any relay (check network/relay URLs)".to_string()
+                        );
+                    }
+
+                    let tags: Vec<Tag> = relay_urls
+                        .iter()
+                        .filter_map(|url| {
+                            let trimmed = url.trim().trim_end_matches('/');
+                            Tag::parse(["r", trimmed]).ok()
+                        })
+                        .collect();
+                    let builder = EventBuilder::new(Kind::Custom(10002), "").tags(tags);
+                    let result = client
+                        .send_event_builder_to(all_targets.clone(), builder)
+                        .await;
                     client.disconnect().await;
-                    return Err("could not connect to any relay (check network/relay URLs)".to_string());
+                    let output = result.map_err(|e| format!("publish failed: {e}"))?;
+                    let failed_set: std::collections::HashSet<String> = output
+                        .failed
+                        .keys()
+                        .map(|url| url.to_string().trim_end_matches('/').to_owned())
+                        .collect();
+                    let sent = all_targets
+                        .iter()
+                        .filter(|t| !failed_set.contains(t.as_str()))
+                        .count();
+                    if sent == 0 {
+                        return Err("publish failed: no relay accepted the event".to_string());
+                    }
+                    Ok::<_, String>((sent, failed_set.len(), all_targets))
+                };
+
+                match tokio::time::timeout(std::time::Duration::from_secs(30), publish_future).await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(
+                        "publish timed out after 30s (check network/relay connectivity)"
+                            .to_string(),
+                    ),
                 }
+            })
+            .map_err(|e: String| crate::Error::InvalidConfig(e))?;
 
-                let tags: Vec<Tag> = relay_urls
-                    .iter()
-                    .filter_map(|url| {
-                        let trimmed = url.trim().trim_end_matches('/');
-                        Tag::parse(["r", trimmed]).ok()
-                    })
-                    .collect();
-                let builder = EventBuilder::new(Kind::Custom(10002), "").tags(tags);
-                let result = client.send_event_builder_to(all_targets.clone(), builder).await;
-                client.disconnect().await;
-                let output = result.map_err(|e| format!("publish failed: {e}"))?;
-                let failed_set: std::collections::HashSet<String> = output
-                    .failed
-                    .keys()
-                    .map(|url| url.to_string().trim_end_matches('/').to_owned())
-                    .collect();
-                let sent = all_targets.iter().filter(|t| !failed_set.contains(t.as_str())).count();
-                if sent == 0 {
-                    return Err("publish failed: no relay accepted the event".to_string());
-                }
-                Ok::<_, String>((sent, failed_set.len(), all_targets))
-            };
-
-            match tokio::time::timeout(std::time::Duration::from_secs(30), publish_future).await {
-                Ok(result) => result,
-                Err(_) => Err("publish timed out after 30s (check network/relay connectivity)".to_string()),
-            }
-        }).map_err(|e: String| crate::Error::InvalidConfig(e))?;
-
-        Ok(PublishRelayListResponse { sent, failed, targets })
+        Ok(PublishRelayListResponse {
+            sent,
+            failed,
+            targets,
+        })
     }
 
-    pub fn restart_schedule_instance(&self, instance_id: &str, payload: serde_json::Value) -> crate::Result<serde_json::Value> {
+    pub fn restart_schedule_instance(
+        &self,
+        instance_id: &str,
+        payload: serde_json::Value,
+    ) -> crate::Result<serde_json::Value> {
         validate_instance_id(instance_id)?;
         let dir = instance_dir(&self.inner.data_dir, instance_id);
         let cmd: ScheduleCommand = serde_json::from_value(payload).unwrap_or(ScheduleCommand {
@@ -771,7 +876,10 @@ impl<R: Runtime> CordnAndroidService<R> {
                     enabled: cmd.enabled,
                     times: cmd.times,
                 };
-                write_atomic(&dir.join("cordn-restart-schedule.json"), &serde_json::to_vec(&stored)?)?;
+                write_atomic(
+                    &dir.join("cordn-restart-schedule.json"),
+                    &serde_json::to_vec(&stored)?,
+                )?;
                 reschedule_timer(&self.inner, instance_id);
             }
             "get" | "permission" => {}
@@ -784,7 +892,11 @@ impl<R: Runtime> CordnAndroidService<R> {
 
         let stored = read_schedule(&dir);
         let next_alarm = if stored.enabled {
-            stored.times.iter().filter_map(|t| next_occurrence_ms(t)).min()
+            stored
+                .times
+                .iter()
+                .filter_map(|t| next_occurrence_ms(t))
+                .min()
         } else {
             None
         };
@@ -798,14 +910,24 @@ impl<R: Runtime> CordnAndroidService<R> {
     }
 }
 
-fn spawn_worker(inner: Arc<Inner>, instance_id: String, config: CoordinatorConfig, private_key_hex: String) {
+fn spawn_worker(
+    inner: Arc<Inner>,
+    instance_id: String,
+    config: CoordinatorConfig,
+    private_key_hex: String,
+) {
     let (stop_tx, stop_rx) = oneshot::channel();
     let dir = instance_dir(&inner.data_dir, &instance_id);
     {
         let mut guard = inner.instances.lock().unwrap();
         if let Some(rt) = guard.get_mut(&instance_id) {
-            if rt.worker.manually_stopped { return; }
-            inner.active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if rt.worker.manually_stopped {
+                return;
+            }
+            rt.worker.suppress_auto_restart = false;
+            inner
+                .active
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             rt.worker.stop_tx = Some(stop_tx);
         } else {
             return;
@@ -815,7 +937,9 @@ fn spawn_worker(inner: Arc<Inner>, instance_id: String, config: CoordinatorConfi
     std::thread::spawn(move || {
         struct Active<'a>(&'a std::sync::atomic::AtomicUsize);
         impl Drop for Active<'_> {
-            fn drop(&mut self) { self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); }
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
         }
         let _active = Active(&inner.active);
         let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -824,6 +948,11 @@ fn spawn_worker(inner: Arc<Inner>, instance_id: String, config: CoordinatorConfi
         {
             Ok(rt) => rt,
             Err(err) => {
+                tracing::error!(
+                    instance = %instance_id,
+                    error = %err,
+                    "failed to build tokio runtime for coordinator worker"
+                );
                 let mut guard = inner.instances.lock().unwrap();
                 if let Some(rtst) = guard.get_mut(&instance_id) {
                     rtst.worker.state = "error".into();
@@ -836,6 +965,8 @@ fn spawn_worker(inner: Arc<Inner>, instance_id: String, config: CoordinatorConfi
             }
         };
 
+        let retry_config = config.clone();
+        let retry_key = private_key_hex.clone();
         let server_cfg = build_server_config(config, private_key_hex, &dir);
         let run_result: Result<(), String> = rt.block_on(async {
             let server = runtime::start(server_cfg)
@@ -855,10 +986,13 @@ fn spawn_worker(inner: Arc<Inner>, instance_id: String, config: CoordinatorConfi
                     rtst.worker.state = "running".into();
                     rtst.worker.public_key = Some(pubkey);
                     rtst.worker.last_error = None;
+                    rtst.worker.auto_restarts = 0;
+                    rtst.worker.next_retry_at_ms = None;
                     let st = build_status(&dir, &rtst.worker);
                     let _ = persist_status(&dir, &st);
                 }
             }
+            tracing::info!(instance = %instance_id, "coordinator worker is running");
 
             let running = server.run_until(async {
                 let _ = stop_rx.await;
@@ -887,15 +1021,97 @@ fn spawn_worker(inner: Arc<Inner>, instance_id: String, config: CoordinatorConfi
             rtst.worker.stop_tx = None;
             match run_result {
                 Ok(()) => {
+                    tracing::info!(
+                        instance = %instance_id,
+                        "coordinator worker stopped (shutdown signal)"
+                    );
                     rtst.worker.state = "stopped".into();
                 }
                 Err(err) => {
+                    tracing::error!(
+                        instance = %instance_id,
+                        error = %err,
+                        "coordinator worker exited with error"
+                    );
                     rtst.worker.state = "error".into();
                     rtst.worker.last_error = Some(err);
                 }
             }
+
+            // Bounded auto-restart for unexpected exits. Manual stops and the
+            // scheduled-restart path (which respawns itself) are excluded.
+            let suppressed = std::mem::replace(&mut rtst.worker.suppress_auto_restart, false);
+            let retryable = !rtst.worker.manually_stopped
+                && !suppressed
+                && rtst.worker.auto_restarts < AUTO_RESTART_LIMIT;
+            let mut retry_delay_ms = 0u64;
+            if retryable {
+                let attempt = rtst.worker.auto_restarts + 1;
+                retry_delay_ms = AUTO_RESTART_BACKOFF_MS[attempt - 1];
+                rtst.worker.auto_restarts = attempt;
+                rtst.worker.next_retry_at_ms = Some(now_millis() + retry_delay_ms);
+                let detail = rtst
+                    .worker
+                    .last_error
+                    .take()
+                    .unwrap_or_else(|| "unexpected exit".into());
+                rtst.worker.last_error = Some(format!(
+                    "{detail} — auto-restart {attempt}/{AUTO_RESTART_LIMIT} in {}s",
+                    retry_delay_ms / 1000
+                ));
+                tracing::warn!(
+                    instance = %instance_id,
+                    attempt,
+                    delay_ms = retry_delay_ms,
+                    "scheduling bounded auto-restart after unexpected worker exit"
+                );
+            } else if suppressed {
+                tracing::info!(
+                    instance = %instance_id,
+                    "auto-restart suppressed (scheduled restart handles this stop)"
+                );
+            } else if rtst.worker.auto_restarts >= AUTO_RESTART_LIMIT {
+                tracing::error!(
+                    instance = %instance_id,
+                    "auto-restart limit reached; leaving worker stopped"
+                );
+            }
+
             let st = build_status(&dir, &rtst.worker);
             let _ = persist_status(&dir, &st);
+            drop(guard);
+
+            if retryable {
+                let inner_retry = inner.clone();
+                let id_retry = instance_id.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(retry_delay_ms));
+                    let proceed = {
+                        let mut g = inner_retry.instances.lock().unwrap();
+                        match g.get_mut(&id_retry) {
+                            Some(rt)
+                                if !rt.worker.manually_stopped
+                                    && (rt.worker.state == "stopped"
+                                        || rt.worker.state == "error") =>
+                            {
+                                rt.worker.state = "starting".into();
+                                rt.worker.last_error = None;
+                                true
+                            }
+                            _ => false,
+                        }
+                    };
+                    if !proceed {
+                        tracing::info!(
+                            instance = %id_retry,
+                            "auto-restart skipped (state changed before retry fired)"
+                        );
+                        return;
+                    }
+                    tracing::info!(instance = %id_retry, "auto-restart timer fired");
+                    spawn_worker(inner_retry, id_retry, retry_config, retry_key);
+                });
+            }
         }
     });
 }
@@ -904,7 +1120,9 @@ fn reschedule_timer(inner: &Arc<Inner>, instance_id: &str) {
     let dir = instance_dir(&inner.data_dir, instance_id);
     let cancel_rx = {
         let mut guard = inner.instances.lock().unwrap();
-        let Some(rt) = guard.get_mut(instance_id) else { return; };
+        let Some(rt) = guard.get_mut(instance_id) else {
+            return;
+        };
         if let Some(prev) = rt.worker.schedule_cancel.take() {
             let _ = prev.send(());
         }
@@ -929,13 +1147,22 @@ fn reschedule_timer(inner: &Arc<Inner>, instance_id: &str) {
         rt.block_on(async move {
             let mut cancel_rx = cancel_rx;
             loop {
-                let Some(strong) = weak_inner.upgrade() else { break; };
+                let Some(strong) = weak_inner.upgrade() else {
+                    break;
+                };
                 let dir = instance_dir(&strong.data_dir, &id);
                 let stored = read_schedule(&dir);
                 if !stored.enabled {
                     break;
                 }
-                let Some(next_ms) = stored.times.iter().filter_map(|t| next_occurrence_ms(t)).min() else { break; };
+                let Some(next_ms) = stored
+                    .times
+                    .iter()
+                    .filter_map(|t| next_occurrence_ms(t))
+                    .min()
+                else {
+                    break;
+                };
                 let now_ms = now_millis();
                 let wait_ms = next_ms.saturating_sub(now_ms).max(1_000);
                 drop(strong);
@@ -956,14 +1183,30 @@ async fn perform_scheduled_restart(inner: &Arc<Inner>, instance_id: &str) {
     let dir = instance_dir(&inner.data_dir, instance_id);
     let should_restart = {
         let mut guard = inner.instances.lock().unwrap();
-        let Some(rt) = guard.get_mut(instance_id) else { return; };
+        let Some(rt) = guard.get_mut(instance_id) else {
+            tracing::warn!(instance = %instance_id, "scheduled restart: instance not found");
+            return;
+        };
         if rt.worker.manually_stopped || rt.worker.state != "running" {
+            tracing::info!(
+                instance = %instance_id,
+                state = %rt.worker.state,
+                manually_stopped = rt.worker.manually_stopped,
+                "scheduled restart skipped (worker not running)"
+            );
             false
         } else if let Some(tx) = rt.worker.stop_tx.take() {
+            // The generic auto-restart must not double-spawn after this
+            // graceful stop; the respawn below handles it.
+            rt.worker.suppress_auto_restart = true;
+            rt.worker.auto_restarts = 0;
+            rt.worker.next_retry_at_ms = None;
             rt.worker.state = "stopping".into();
             let _ = tx.send(());
+            tracing::info!(instance = %instance_id, "scheduled restart: sending stop signal");
             true
         } else {
+            tracing::warn!(instance = %instance_id, "scheduled restart: no stop channel available");
             false
         }
     };
@@ -976,7 +1219,9 @@ async fn perform_scheduled_restart(inner: &Arc<Inner>, instance_id: &str) {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let stopped = {
             let guard = inner.instances.lock().unwrap();
-            let Some(rt) = guard.get(instance_id) else { return; };
+            let Some(rt) = guard.get(instance_id) else {
+                return;
+            };
             if rt.worker.manually_stopped {
                 return;
             }
@@ -987,19 +1232,54 @@ async fn perform_scheduled_restart(inner: &Arc<Inner>, instance_id: &str) {
         }
     }
 
-    let config = read_json::<CoordinatorConfig>(&dir.join("cordn-config.json")).unwrap_or_default();
-    let Ok(private_key) = get_or_create_identity(&dir, None) else { return; };
+    let config = match read_json::<CoordinatorConfig>(&dir.join("cordn-config.json")) {
+        Some(config) => config,
+        None => {
+            tracing::warn!(
+                instance = %instance_id,
+                "scheduled restart: config unreadable — restarting with defaults (empty relay list)"
+            );
+            CoordinatorConfig::default()
+        }
+    };
+    let private_key = match get_or_create_identity(&dir, None) {
+        Ok(key) => key,
+        Err(err) => {
+            tracing::error!(
+                instance = %instance_id,
+                error = %err,
+                "scheduled restart: identity unavailable — restart aborted, coordinator left stopped"
+            );
+            return;
+        }
+    };
 
     {
         let mut guard = inner.instances.lock().unwrap();
-        let Some(rt) = guard.get_mut(instance_id) else { return; };
-        if rt.worker.manually_stopped || matches!(rt.worker.state.as_str(), "starting" | "running") {
+        let Some(rt) = guard.get_mut(instance_id) else {
+            tracing::warn!(instance = %instance_id, "scheduled restart: instance vanished before respawn");
             return;
+        };
+        if rt.worker.manually_stopped || matches!(rt.worker.state.as_str(), "starting" | "running")
+        {
+            tracing::warn!(
+                instance = %instance_id,
+                state = %rt.worker.state,
+                "scheduled restart: worker already restarting or stopped manually — skipping respawn"
+            );
+            return;
+        }
+        if rt.worker.state == "stopping" {
+            tracing::warn!(
+                instance = %instance_id,
+                "scheduled restart: worker still stopping after 30s — respawning anyway"
+            );
         }
         rt.worker.state = "starting".into();
         rt.worker.last_error = None;
     }
     spawn_worker(inner.clone(), instance_id.to_owned(), config, private_key);
+    tracing::info!(instance = %instance_id, "scheduled restart: worker respawned");
 }
 
 fn build_server_config(
@@ -1020,6 +1300,12 @@ fn build_server_config(
             sqlite_synchronous: Synchronous::Normal,
         },
         max_age_ms: i64::from(config.max_age_days) * 86_400_000,
+        discoverability: DiscoverabilityConfig {
+            // No hardcoded fallback relays: self-description publications go
+            // only to the relays the user configured in Settings.
+            fallback_relay_urls: Vec::new(),
+            ..DiscoverabilityConfig::default()
+        },
         ..ServerConfig::default()
     }
 }
@@ -1076,12 +1362,20 @@ fn build_status(data_dir: &Path, worker: &WorkerState) -> ServiceStatus {
     let label = health_label(&worker.state, health.as_ref());
     ServiceStatus {
         health_label: Some(label),
-        health: if worker.state == "running" { health } else { None },
+        health: if worker.state == "running" {
+            health
+        } else {
+            None
+        },
         state: worker.state.clone(),
         public_key: worker.public_key.clone(),
         last_error: worker.last_error.clone(),
-        recovery_attempt: None,
-        next_retry_at: None,
+        recovery_attempt: if worker.auto_restarts > 0 {
+            Some(worker.auto_restarts as u64)
+        } else {
+            None
+        },
+        next_retry_at: worker.next_retry_at_ms,
         wanted: None,
         battery_exempt: true,
     }
@@ -1100,17 +1394,30 @@ fn health_label(state: &str, health: Option<&serde_json::Value>) -> String {
     if !(-30_000..=90_000).contains(&age) {
         return "Status stale — check coordinator".into();
     }
-    let critical = h.get("criticalTaskFailed").and_then(|v| v.as_bool()).unwrap_or(false);
+    let critical = h
+        .get("criticalTaskFailed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let loop_age = h.get("loopAgeMs").and_then(|v| v.as_i64()).unwrap_or(0);
     if critical || loop_age > 180_000 {
         return "Degraded — transport not progressing".into();
     }
-    let connected = h.get("connectedRelays").and_then(|v| v.as_i64()).unwrap_or(0);
+    let connected = h
+        .get("connectedRelays")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     let total = h.get("totalRelays").and_then(|v| v.as_i64()).unwrap_or(0);
     if connected == 0 {
-        return if total > 0 { format!("Waiting for relay connection (0/{total})") } else { "Waiting for relay connection".into() };
+        return if total > 0 {
+            format!("Waiting for relay connection (0/{total})")
+        } else {
+            "Waiting for relay connection".into()
+        };
     }
-    let rejected = h.get("rejectedSubscriptions").and_then(|v| v.as_i64()).unwrap_or(0);
+    let rejected = h
+        .get("rejectedSubscriptions")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     if rejected > 0 {
         return if total > 0 {
             format!("Degraded — subscription rejected ({rejected}, {connected}/{total} connected)")
@@ -1129,7 +1436,9 @@ fn health_label(state: &str, health: Option<&serde_json::Value>) -> String {
 
 fn validate_schedule(times: &[String]) -> crate::Result<()> {
     if !(1..=2).contains(&times.len()) {
-        return Err(crate::Error::InvalidConfig("Choose one or two restart times".into()));
+        return Err(crate::Error::InvalidConfig(
+            "Choose one or two restart times".into(),
+        ));
     }
     let mut parsed_mins = Vec::with_capacity(times.len());
     for t in times {
@@ -1140,21 +1449,31 @@ fn validate_schedule(times: &[String]) -> crate::Result<()> {
     }
     if times.len() == 2 {
         if parsed_mins[0] == parsed_mins[1] {
-            return Err(crate::Error::InvalidConfig("Restart times must be different".into()));
+            return Err(crate::Error::InvalidConfig(
+                "Restart times must be different".into(),
+            ));
         }
         let gap = (parsed_mins[0] - parsed_mins[1]).abs();
         if gap.min(1440 - gap) < 15 {
-            return Err(crate::Error::InvalidConfig("Keep restarts at least 15 minutes apart".into()));
+            return Err(crate::Error::InvalidConfig(
+                "Keep restarts at least 15 minutes apart".into(),
+            ));
         }
     }
     Ok(())
 }
 
 fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
-    if s.len() != 5 || &s[2..3] != ":" { return None; }
+    if s.len() != 5 || &s[2..3] != ":" {
+        return None;
+    }
     let hh: u32 = s[0..2].parse().ok()?;
     let mm: u32 = s[3..5].parse().ok()?;
-    if hh < 24 && mm < 60 { Some((hh, mm)) } else { None }
+    if hh < 24 && mm < 60 {
+        Some((hh, mm))
+    } else {
+        None
+    }
 }
 
 fn next_occurrence_ms(time_str: &str) -> Option<u64> {
@@ -1162,12 +1481,21 @@ fn next_occurrence_ms(time_str: &str) -> Option<u64> {
     let target_time = NaiveTime::from_hms_opt(hh, mm, 0)?;
     let now = Local::now();
     let today_naive = now.date_naive().and_time(target_time);
-    let candidate = Local.from_local_datetime(&today_naive).earliest().or_else(|| Local.from_local_datetime(&today_naive).latest())?;
+    let candidate = Local
+        .from_local_datetime(&today_naive)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&today_naive).latest())?;
     let next = if candidate > now {
         candidate
     } else {
-        let tomorrow_naive = now.date_naive().checked_add_days(Days::new(1))?.and_time(target_time);
-        Local.from_local_datetime(&tomorrow_naive).earliest().or_else(|| Local.from_local_datetime(&tomorrow_naive).latest())?
+        let tomorrow_naive = now
+            .date_naive()
+            .checked_add_days(Days::new(1))?
+            .and_time(target_time);
+        Local
+            .from_local_datetime(&tomorrow_naive)
+            .earliest()
+            .or_else(|| Local.from_local_datetime(&tomorrow_naive).latest())?
     };
     u64::try_from(next.timestamp_millis()).ok()
 }
@@ -1177,9 +1505,11 @@ fn read_schedule(data_dir: &Path) -> StoredSchedule {
 }
 
 fn count_table(conn: &Connection, table: &str) -> Option<u64> {
-    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0))
-        .ok()
-        .and_then(|n| u64::try_from(n).ok())
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .ok()
+    .and_then(|n| u64::try_from(n).ok())
 }
 
 fn delete_database(data_dir: &Path) {
@@ -1204,14 +1534,28 @@ fn init_logging(data_dir: &Path) {
 }
 
 fn tail_file(path: &Path) -> String {
-    let Ok(mut file) = File::open(path) else { return String::new(); };
-    let Ok(meta) = file.metadata() else { return String::new(); };
+    let Ok(mut file) = File::open(path) else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
     let start = meta.len().saturating_sub(MAX_LOG_BYTES);
-    if file.seek(SeekFrom::Start(start)).is_err() { return String::new(); }
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
     let mut buf = Vec::new();
-    if file.read_to_end(&mut buf).is_err() { return String::new(); }
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
     let text = String::from_utf8_lossy(&buf).into_owned();
-    if start == 0 { text } else { text.split_once('\n').map(|(_, rest)| rest.to_owned()).unwrap_or(text) }
+    if start == 0 {
+        text
+    } else {
+        text.split_once('\n')
+            .map(|(_, rest)| rest.to_owned())
+            .unwrap_or(text)
+    }
 }
 
 fn persist_status(data_dir: &Path, status: &ServiceStatus) -> crate::Result<()> {
@@ -1235,5 +1579,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> crate::Result<()> {
 }
 
 fn now_millis() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }

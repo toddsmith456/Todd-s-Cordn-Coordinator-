@@ -46,7 +46,8 @@ export type InstancesResponse = { instances: InstanceStatus[] };
 export const MAX_INSTANCES = 5;
 
 export const defaultConfig: CoordinatorConfig = {
-	relayUrls: ['wss://relay.contextvm.org', 'wss://relay2.contextvm.org', 'wss://cordn.feeds.relay.tools'],
+	// No relays are baked in; the user configures them in Settings.
+	relayUrls: [],
 	serverName: 'cordn-server',
 	serverAbout: null,
 	serverWebsite: null,
